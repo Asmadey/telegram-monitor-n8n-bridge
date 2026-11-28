@@ -28,7 +28,7 @@ pending-строки + RETURNING:
 import datetime
 import json
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 
 from app.models import Job
 
@@ -58,21 +58,27 @@ async def enqueue_job(
     return job
 
 
-def claim_statement(dialect_name: str, now: datetime.datetime):
+def claim_statement(
+    dialect_name: str, now: datetime.datetime, *, kind: str | None = None
+):
     """Атомарный захват старейшей pending-задачи: один UPDATE.
 
     Возвращает id ровно одной строки ИЛИ ничего — конкурент, забравший
     строку раньше, невидим (SKIP LOCKED на Postgres; на SQLite UPDATE
     единственного писателя в моменте добивается того же).
+
+    `kind` сужает захват одним видом (быстрая дорожка Комментатора, 15.8б).
+    Механизм тот же — тот же UPDATE по статусу: тик, берущий любой вид, и
+    дорожка, берущая только свой, одну строку взять не могут.
     """
+    conditions = [
+        Job.status == STATUS_PENDING,
+        or_(Job.retry_after.is_(None), Job.retry_after <= now),
+    ]
+    if kind is not None:
+        conditions.append(Job.kind == kind)
     subquery = (
-        select(Job.id)
-        .where(
-            Job.status == STATUS_PENDING,
-            or_(Job.retry_after.is_(None), Job.retry_after <= now),
-        )
-        .order_by(Job.created_at, Job.id)
-        .limit(1)
+        select(Job.id).where(*conditions).order_by(Job.created_at, Job.id).limit(1)
     )
     if dialect_name == "postgresql":
         subquery = subquery.with_for_update(skip_locked=True)
@@ -84,15 +90,38 @@ def claim_statement(dialect_name: str, now: datetime.datetime):
     )
 
 
-async def claim_next_job(db, *, now: datetime.datetime | None = None):
-    """Забрать одну задачу из очереди (вызывает воркер) — или None."""
+async def claim_next_job(
+    db, *, now: datetime.datetime | None = None, kind: str | None = None
+):
+    """Забрать одну задачу из очереди (вызывает воркер) — или None.
+    `kind` — только этот вид (см. `claim_statement`)."""
     now = now or _utcnow()
-    result = await db.execute(claim_statement(db.bind.dialect.name, now))
+    result = await db.execute(claim_statement(db.bind.dialect.name, now, kind=kind))
     job_id = result.scalar_one_or_none()
     await db.commit()
     if job_id is None:
         return None
     return await db.get(Job, job_id)
+
+
+async def next_due(db, *, kind: str) -> datetime.datetime | None:
+    """Ближайший `retry_after` отложенных pending-задач вида — или None.
+
+    По нему быстрая дорожка (15.8б) ставит себе будильник: отложенная
+    стадия выполняется в свой срок, а не на следующем тике.
+    """
+    due = await db.scalar(
+        select(func.min(Job.retry_after)).where(
+            Job.status == STATUS_PENDING,
+            Job.kind == kind,
+            Job.retry_after.is_not(None),
+        )
+    )
+    await db.commit()
+    if due is not None and due.tzinfo is None:
+        # SQLite отдаёт время без зоны, Postgres — с ней
+        due = due.replace(tzinfo=datetime.timezone.utc)
+    return due
 
 
 async def requeue_hung_jobs(
