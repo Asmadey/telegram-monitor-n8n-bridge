@@ -819,6 +819,12 @@ class CommentLog(Base):
     # диалога — `awaiting_input`, пока бот ждёт текст после «Изменить».
     bot_message_id: Mapped[int | None] = mapped_column(BigInteger)
     bot_state: Mapped[str | None] = mapped_column(String(16))
+    # Ответ на ответ (15.10): сообщение человека в группе обсуждения, на
+    # которое отвечаем, его автор (потолок «одному человеку — один ответ в
+    # ветке») и сама реплика (её цитирует бот подтверждения).
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    reply_to_sender_id: Mapped[int | None] = mapped_column(BigInteger)
+    reply_to_text: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_now
     )
@@ -836,6 +842,17 @@ class CommentLog(Base):
             unique=True,
             postgresql_where=sa_text("kind = 'comment'"),
             sqlite_where=sa_text("kind = 'comment'"),
+        ),
+        # «Один ответ на сообщение человека» (15.10) — по той же причине:
+        # повтор обновления Telegram не должен дать второй ответ.
+        Index(
+            "uq_comment_log_one_reply_per_message",
+            "user_id",
+            "discussion_chat_id",
+            "reply_to_message_id",
+            unique=True,
+            postgresql_where=sa_text("kind = 'reply'"),
+            sqlite_where=sa_text("kind = 'reply'"),
         ),
         Index("ix_comment_log_user_created", "user_id", "created_at"),
     )

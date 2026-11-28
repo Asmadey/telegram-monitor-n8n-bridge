@@ -10,7 +10,7 @@
 (`forbidden_content`, `pick_delay`, `is_paused`) и обёртку вызова
 `guarded_call` — FloodWait, PEER_FLOOD, тайм-аут, понятная причина отказа.
 Привязаны к Комментатору только `claim_post` / `publish_comment` /
-`edit_comment`: они знают журнал `comment_log`.
+`publish_reply` / `edit_comment`: они знают журнал `comment_log`.
 
 **Кто пишет строку журнала.** Слой, а не вызывающий: «один комментарий на
 пост» держится только тогда, когда отметка «отправка начата» ложится в ту же
@@ -267,8 +267,10 @@ async def claim_post(
     """Занять пост: строка журнала или None, если пост уже занят.
 
     Код отсекает дубль до вызова Telegram (SELECT), база — гонку между
-    SELECT и INSERT (частичный уникальный индекс 15.5). Ответов под одним
-    постом может быть сколько угодно — для них проверки нет.
+    SELECT и INSERT (частичные уникальные индексы). Ключ комментария —
+    (источник, канал, пост) (15.5); ответов под одним постом может быть
+    сколько угодно, но на одно сообщение человека — один (15.10): ключ
+    ответа — (тенант, группа обсуждения, `reply_to_message_id`).
 
     IntegrityError откатывает ВСЮ сессию (факт 4 CLAUDE.md): после None по
     гонке вызывающий перечитывает свои объекты, а не трогает старые.
@@ -283,6 +285,21 @@ async def claim_post(
                     CommentLog.chat_id == chat_id,
                     CommentLog.post_id == post_id,
                     CommentLog.kind == "comment",
+                )
+                .limit(1)
+            )
+        ).first()
+        if taken is not None:
+            return None
+    elif fields.get("reply_to_message_id") is not None:
+        taken = (
+            await db.scalars(
+                TenantRepo(db, user_id)
+                .query(CommentLog)
+                .where(
+                    CommentLog.kind == "reply",
+                    CommentLog.discussion_chat_id == fields.get("discussion_chat_id"),
+                    CommentLog.reply_to_message_id == fields["reply_to_message_id"],
                 )
                 .limit(1)
             )
@@ -427,6 +444,82 @@ async def publish_comment(
     `placeholder_text`, готовый текст потом приходит правкой.
     Исход пишется в `entry`; задержку выдерживает вызывающий (`pick_delay`).
     """
+
+    async def _send():
+        return await gateway.send_comment(client, channel, entry.post_id, text)
+
+    return await _publish(
+        db,
+        settings=settings,
+        entry=entry,
+        text=text,
+        send=_send,
+        placeholder=placeholder,
+        username=channel_username or getattr(channel, "username", None),
+        now=now,
+        alert=alert,
+        timeout=timeout,
+    )
+
+
+async def publish_reply(
+    db,
+    gateway,
+    client,
+    *,
+    settings: CommenterSettings,
+    entry: CommentLog,
+    text: str,
+    channel_username: str | None = None,
+    now: datetime.datetime | None = None,
+    alert=alert_owner,
+    timeout: float = SEND_TIMEOUT,
+) -> OutboundResult:
+    """Ответить человеку в группе обсуждения (15.10): строка `kind='reply'`
+    из `claim_post` знает группу и id его сообщения.
+
+    Заслоны те же, что у комментария, и в том же порядке: пауза, FloodWait,
+    суточный лимит (ответы входят в него — решение владельца), запреты в
+    тексте; PEER_FLOOD так же ставит источник на паузу.
+    """
+    if entry.discussion_chat_id is None or entry.reply_to_message_id is None:
+        return _refuse(
+            TELEGRAM_ERROR, "отвечать некуда: не известно сообщение человека"
+        )
+    chat_id, reply_to = entry.discussion_chat_id, entry.reply_to_message_id
+
+    async def _send():
+        return await gateway.send_reply(client, chat_id, reply_to, text)
+
+    return await _publish(
+        db,
+        settings=settings,
+        entry=entry,
+        text=text,
+        send=_send,
+        placeholder=False,
+        username=channel_username,
+        now=now,
+        alert=alert,
+        timeout=timeout,
+    )
+
+
+async def _publish(
+    db,
+    *,
+    settings: CommenterSettings,
+    entry: CommentLog,
+    text: str,
+    send: Callable[[], Awaitable[Any]],
+    placeholder: bool,
+    username: str | None,
+    now: datetime.datetime | None,
+    alert,
+    timeout: float,
+) -> OutboundResult:
+    """Общая часть публикации нового сообщения: заслоны, отметка попытки,
+    вызов под `guarded_call`, исход в строку журнала."""
     now = now or _utcnow()
     if (
         entry.sent_at is not None
@@ -456,13 +549,10 @@ async def publish_comment(
     entry.sent_at = now
     await db.commit()
 
-    async def _send():
-        return await gateway.send_comment(client, channel, entry.post_id, text)
-
     message, failure = await guarded_call(
         db,
         user_id=entry.user_id,
-        call=_send,
+        call=send,
         on_peer_flood=_pause_on_peer_flood(db, settings, entry.user_id, alert),
         timeout=timeout,
     )
@@ -476,7 +566,6 @@ async def publish_comment(
         return failure
 
     sent_at = _utcnow()
-    username = channel_username or getattr(channel, "username", None)
     url = comment_link(username, entry.post_id, message.id)
     entry.status = "sent"
     entry.sent_at = sent_at
@@ -489,7 +578,9 @@ async def publish_comment(
     else:
         entry.comment_text = text
     posted = _aware(entry.post_date)
-    if posted is not None and entry.latency_ms is None:
+    # «от поста до сообщения» — мера скорости комментария; у ответа она
+    # ничего не значит (он ждёт человека, а не пост)
+    if entry.kind != "reply" and posted is not None and entry.latency_ms is None:
         entry.latency_ms = max(0, int((sent_at - posted).total_seconds() * 1000))
     await db.commit()
     return OutboundResult(

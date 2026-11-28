@@ -163,6 +163,24 @@ class TelegramGateway:
             channel, text, comment_to=post_id, parse_mode=None, link_preview=False
         )
 
+    async def send_reply(self, client, chat_id: int, reply_to: int, text: str):
+        """Ответ человеку в группе обсуждения (15.10): `reply_to` — id его
+        сообщения, поэтому ответ ложится в ту же ветку под постом.
+
+        Голый id группы — из кэша сущностей, которого у `StringSession`
+        после перезапуска нет: как у правки, ValueError без похода в
+        Telegram → прогрев диалогами и вторая попытка.
+        """
+        try:
+            return await client.send_message(
+                chat_id, text, reply_to=reply_to, parse_mode=None, link_preview=False
+            )
+        except ValueError:
+            await self.prime(client)
+            return await client.send_message(
+                chat_id, text, reply_to=reply_to, parse_mode=None, link_preview=False
+            )
+
     async def edit_comment(self, client, chat_id: int, message_id: int, text: str):
         """Правка своего сообщения в группе обсуждения.
 

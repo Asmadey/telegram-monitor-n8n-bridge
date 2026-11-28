@@ -76,8 +76,13 @@ from app.services.channels import (
 )
 from app.services.cleanup import purge_older_than
 from app.services.commenter_bot import KIND_BOT_ACTION, CommenterBot
-from app.services.commenter_listener import KIND_COMMENT_POST, CommenterListener
+from app.services.commenter_listener import (
+    KIND_COMMENT_POST,
+    KIND_COMMENT_REPLY,
+    CommenterListener,
+)
 from app.services.commenter_pipeline import CommenterPipeline
+from app.services.commenter_replies import ReplyPipeline
 from app.services.dedup import filter_new
 from app.services.dispatch import dispatch, store_avatar
 from app.services.findings import (
@@ -247,7 +252,7 @@ LANE_MIN_WAIT = 0.1
 # Что берёт дорожка: посты Комментатора и нажатия кнопок бота (15.9) — оба
 # ждёт человек. Исполняются под одним замком: «Отправить» публикует от того
 # же аккаунта и проходит тот же суточный лимит 15.4.
-LANE_KINDS = (KIND_COMMENT_POST, KIND_BOT_ACTION)
+LANE_KINDS = (KIND_COMMENT_POST, KIND_COMMENT_REPLY, KIND_BOT_ACTION)
 
 
 def _utcnow() -> datetime.datetime:
@@ -378,6 +383,8 @@ class Worker:
         )
         # Конвейер `comment_post` (15.8); зависимости — атрибуты, тест их подменяет.
         self.commenter = CommenterPipeline()
+        # Ответы на ответы (15.10): задача `comment_reply` от слушателя.
+        self.replies = ReplyPipeline()
         # Кнопки бота подтверждения (15.9): задача `bot_action` от web.
         self.commenter_bot = CommenterBot()
 
@@ -598,20 +605,29 @@ class Worker:
             if source is None:
                 raise LookupError("источник не найден у владельца задачи")
             await self.check_source(db, source)
-        elif job.kind == KIND_COMMENT_POST:
-            # Конвейер Комментатора (15.8). Задержка перед публикацией — не сон
-            # в тике, а отложенный запуск: шаг продолжения ложится в payload
-            # задачи ДО JobDeferred (обработчик откатывает сессию, а
-            # закоммиченное откат не трогает).
+        elif job.kind in (KIND_COMMENT_POST, KIND_COMMENT_REPLY):
+            # Конвейер Комментатора (15.8) и ответов на ответы (15.10).
+            # Задержка перед публикацией — не сон в тике, а отложенный
+            # запуск: шаг продолжения ложится в payload задачи ДО JobDeferred
+            # (обработчик откатывает сессию, а закоммиченное откат не трогает).
             job_id = job.id
-            step = await self.commenter.run(
-                db,
-                job.user_id,
-                payload,
-                telegram=self.telegram,
-                resolve=self._resolve_channel,
-                llm_caller=senders.get("llm_caller"),
-            )
+            if job.kind == KIND_COMMENT_REPLY:
+                step = await self.replies.run(
+                    db,
+                    job.user_id,
+                    payload,
+                    telegram=self.telegram,
+                    llm_caller=senders.get("llm_caller"),
+                )
+            else:
+                step = await self.commenter.run(
+                    db,
+                    job.user_id,
+                    payload,
+                    telegram=self.telegram,
+                    resolve=self._resolve_channel,
+                    llm_caller=senders.get("llm_caller"),
+                )
             if step.defer_until is not None:
                 stored = await db.get(Job, job_id)
                 if stored is not None:
