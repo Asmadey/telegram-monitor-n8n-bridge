@@ -10,7 +10,12 @@ Cookie-аутентификация без CSRF означает: сторонн
 
 import pytest
 
-from app.security.csrf import CSRF_COOKIE, CSRF_HEADER, SAFE_METHODS
+from app.security.csrf import (
+    CSRF_COOKIE,
+    CSRF_EXEMPT_PREFIXES,
+    CSRF_HEADER,
+    SAFE_METHODS,
+)
 from tests.conftest import walk_routes
 
 SIGNUP = {
@@ -23,7 +28,7 @@ SIGNUP = {
 def _non_get_paths(app):
     for route in walk_routes(app.routes):
         path = getattr(route, "path", None)
-        if not path:
+        if not path or path.startswith(CSRF_EXEMPT_PREFIXES):
             continue
         methods = set(getattr(route, "methods", None) or set())
         for method in sorted(methods - SAFE_METHODS):
@@ -43,6 +48,16 @@ async def test_every_non_get_route_rejects_missing_csrf(raw_client):
             f"{method} {path} без CSRF-заголовка прошёл ({r.status_code})"
         )
     assert checked, "ни одного не-GET маршрута — тест вырожден"
+
+
+def test_csrf_exemptions_are_only_cookieless_entries():
+    """Исключение из CSRF — только вход без cookie-аутентификации.
+
+    Сейчас он один: webhook бота (15.9), его зовёт Telegram, а удостоверение
+    — секрет в заголовке (test_178). Новое исключение обязано прийти сюда с
+    тем же обоснованием, а не тихо дописаться в список.
+    """
+    assert CSRF_EXEMPT_PREFIXES == ("/api/bot/webhook/",)
 
 
 @pytest.mark.asyncio

@@ -42,6 +42,7 @@ import logging
 import signal
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -74,6 +75,7 @@ from app.services.channels import (
     entity_name,
 )
 from app.services.cleanup import purge_older_than
+from app.services.commenter_bot import KIND_BOT_ACTION, CommenterBot
 from app.services.commenter_listener import KIND_COMMENT_POST, CommenterListener
 from app.services.commenter_pipeline import CommenterPipeline
 from app.services.dedup import filter_new
@@ -86,6 +88,7 @@ from app.services.findings import (
     response_schema,
 )
 from app.services.jobs import (
+    JOBS_CHANNEL,
     claim_next_job,
     fail_job,
     finish_job,
@@ -241,6 +244,10 @@ LANE_WAKE_SLACK = 0.05
 # Нижняя граница сна между проходами: срок уже наступил, а захват пуст
 # (задачу забрал тик) — без неё дорожка крутилась бы вхолостую.
 LANE_MIN_WAIT = 0.1
+# Что берёт дорожка: посты Комментатора и нажатия кнопок бота (15.9) — оба
+# ждёт человек. Исполняются под одним замком: «Отправить» публикует от того
+# же аккаунта и проходит тот же суточный лимит 15.4.
+LANE_KINDS = (KIND_COMMENT_POST, KIND_BOT_ACTION)
 
 
 def _utcnow() -> datetime.datetime:
@@ -371,6 +378,8 @@ class Worker:
         )
         # Конвейер `comment_post` (15.8); зависимости — атрибуты, тест их подменяет.
         self.commenter = CommenterPipeline()
+        # Кнопки бота подтверждения (15.9): задача `bot_action` от web.
+        self.commenter_bot = CommenterBot()
 
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
@@ -458,7 +467,7 @@ class Worker:
         # — это ленивая загрузка, то есть MissingGreenlet в async-сессии
         job_id, job_kind = job.id, job.kind
         try:
-            if job_kind == KIND_COMMENT_POST:
+            if job_kind in LANE_KINDS:
                 # Тик и дорожка — разные корутины, и задачи Комментатора у
                 # них исполняются по одной: суточный лимит слоя 15.4 —
                 # проверка перед отправкой, и две параллельные отправки
@@ -477,7 +486,7 @@ class Worker:
                 stale.retry_after = deferred.retry_after
                 stale.error = None
                 await db.commit()
-            if job_kind == KIND_COMMENT_POST:
+            if job_kind in LANE_KINDS:
                 # дорожка пересчитает будильник — и когда отложил тик
                 self.wake_comment_lane()
             return False
@@ -610,6 +619,20 @@ class Worker:
                         step.payload or payload, ensure_ascii=False
                     )
                     await db.commit()
+                raise JobDeferred(step.defer_until)
+        elif job.kind == KIND_BOT_ACTION:
+            # Нажатие кнопки бота (15.9): web принял апдейт и поставил задачу,
+            # отправляет воркер — MTProto-клиенты только здесь.
+            job_id = job.id
+            step = await self.commenter_bot.handle(
+                db,
+                job.user_id,
+                payload,
+                telegram=self.telegram,
+                resolve=self._resolve_channel,
+                llm_caller=senders.get("llm_caller"),
+            )
+            if step.defer_until is not None:
                 raise JobDeferred(step.defer_until)
         else:
             raise ValueError(f"неизвестный вид задачи: {job.kind}")
@@ -2074,13 +2097,13 @@ class Worker:
             for _ in range(LANE_MAX_JOBS):
                 if self._stop.is_set() or not self._is_leader:
                     return None
-                job = await claim_next_job(db, kind=KIND_COMMENT_POST)
+                job = await claim_next_job(db, kind=LANE_KINDS)
                 if job is None:
                     break
                 await self._execute_job(db, job, **senders)
             else:
                 return 0.0  # очередь не исчерпана — сразу новый проход
-            due = await next_due(db, kind=KIND_COMMENT_POST)
+            due = await next_due(db, kind=LANE_KINDS)
         if due is None:
             return None
         left = (due - _utcnow()).total_seconds() + LANE_WAKE_SLACK
@@ -2187,6 +2210,7 @@ async def _amain() -> None:
                     await worker.pool.close()
                     return
                 worker._leadership = leadership.check
+                await _listen_for_jobs(connection, worker)
                 try:
                     await worker.run()
                 finally:
@@ -2211,6 +2235,23 @@ async def _amain() -> None:
                 "development and tests only"
             )
             await worker.run()
+
+
+async def _listen_for_jobs(connection, worker: Worker) -> None:
+    """LISTEN на канале очереди: web ставит `bot_action` (15.9) и шлёт NOTIFY,
+    воркер будит быструю дорожку — нажатие исполняется за секунды, а не на
+    тике. Слушает соединение блокировки лидерства: оно выделенное, живёт
+    ровно столько, сколько лидерство, и в AUTOCOMMIT. Не вышло — не беда:
+    задачу подберёт тик.
+    """
+    try:
+        raw = await connection.get_raw_connection()
+        driver: Any = raw.driver_connection
+        await driver.add_listener(
+            JOBS_CHANNEL, lambda *_args: worker.wake_comment_lane()
+        )
+    except Exception as exc:  # noqa: BLE001 — страховка — тик
+        logger.warning("LISTEN очереди не поставлен: %s", redact(_reason(exc)))
 
 
 class PostgresLeadership:

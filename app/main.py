@@ -16,6 +16,7 @@ from app.api import (
     account,
     admin,
     auth,
+    bot,
     checks,
     cleanup,
     feed,
@@ -31,6 +32,7 @@ from app.security.cors import CorsMiddleware
 from app.security.crypto import validate_encryption_key
 from app.security.csrf import (
     CSRF_COOKIE,
+    CSRF_EXEMPT_PREFIXES,
     SAFE_METHODS,
     issue_csrf_cookie,
     verify_csrf,
@@ -82,6 +84,9 @@ app.include_router(cleanup.router)  # К2: автоочистка базы
 app.include_router(ops.router)  # 10.2: база, воркер, возраст очереди
 app.include_router(usage.router)  # 12.7: расход токенов по источникам
 app.include_router(account.router)  # 13.2: экспорт и удаление аккаунта
+# 15.9: вход webhook бота — без сессии, это Telegram; заслоны — путь, секрет
+# заголовка и отправитель (см. app/api/bot.py)
+app.include_router(bot.router)
 
 app.add_middleware(CorsMiddleware)  # раздельный деплой: Vercel ↔ Railway
 
@@ -135,7 +140,11 @@ async def csrf_protect(request: Request, call_next):
     подделал запрос. Новым посетителям тут же выдаётся anon-токен: браузер
     грузит страницу (GET) и уже с неё шлёт POST-ы с заголовком.
     """
-    if request.method not in SAFE_METHODS and not verify_csrf(request):
+    if (
+        request.method not in SAFE_METHODS
+        and not request.url.path.startswith(CSRF_EXEMPT_PREFIXES)
+        and not verify_csrf(request)
+    ):
         return JSONResponse(
             {"detail": "CSRF-токен отсутствует или неверен"}, status_code=403
         )
