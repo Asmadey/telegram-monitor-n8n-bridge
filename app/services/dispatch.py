@@ -33,7 +33,7 @@ from app.db import TenantRepo
 from app.models import ChatAvatar, FeedItem, Integration, SentMessage
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
-from app.services.llm import process_messages_batch_with_llm
+from app.services.llm import active_model, process_messages_batch_with_llm
 from app.services.telegram_markup import escape as tg_escape
 from app.services.telegram_markup import rich_html_to_plain, to_telegram_html
 from app.services.webhook import send_webhook
@@ -376,8 +376,10 @@ async def dispatch(
             messages_count=len(messages),
             ai_analysis="",
             raw_messages_json=json.dumps(messages, ensure_ascii=False),
+            # модель активного провайдера (15.2), а не всегда OpenRouter
             model_name=(
-                integration.openrouter_model
+                # колонка карточки — 128 символов, модель Ollama — до 255
+                active_model(integration)[:128]
                 if integration is not None and integration.openrouter_enabled
                 else MODEL_DIRECT
             ),

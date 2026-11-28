@@ -1,5 +1,7 @@
 """Настройки интеграций (К2) — порт server.py:1530-1791: n8n, OpenRouter, бот.
 
+С 15.2 — ещё Ollama Cloud и переключатель активного LLM-провайдера.
+
 Самая опасная часть монолита: эндпоинты открыты всему интернету, отдают сырые
 ключи (К3), хранят их открытым текстом (К4) и принимают произвольный
 webhook_url без проверки (К5). Шифрование и валидацию уже держит сервисный
@@ -15,7 +17,7 @@ webhook_url без проверки (К5). Шифрование и валида�
    сеть и ходить туда по расписанию — та же дыра, просто отложенная.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -29,6 +31,7 @@ from app.services.integrations import (
     update_integration_config,
 )
 from app.services.journal import add_log
+from app.services.llm import DEFAULT_OLLAMA_MODEL
 from app.services.webhook import UnsafeWebhookURL, validate_webhook_url
 
 router = APIRouter(dependencies=[Depends(require_user)])
@@ -53,6 +56,16 @@ class OpenRouterConfig(BaseModel):
     base_url: str | None = None
     model: str | None = None
     is_enabled: bool | None = None
+
+
+class OllamaConfig(BaseModel):
+    api_key: str | None = None
+    model: str | None = None
+
+
+class LLMProviderChoice(BaseModel):
+    # перечень — LLM_PROVIDERS (app/models); чужое значение — 422 до обработчика
+    provider: Literal["openrouter", "ollama"]
 
 
 class TelegramForwardConfig(BaseModel):
@@ -175,6 +188,80 @@ async def save_openrouter(
 
 
 # --------------------------------------------------------------------------
+# Ollama Cloud и активный провайдер (15.2)
+# --------------------------------------------------------------------------
+#
+# Ключ Ollama живёт по тем же трём правилам, что ключ OpenRouter: наружу —
+# маска и признак наличия, отсутствующее поле не затирает, "" — очищает.
+
+
+@router.get("/api/ollama")
+async def get_ollama(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    row, secrets = await _secrets(repo)
+    key = secrets.get("ollama_api_key", "")
+    return {
+        "has_key": bool(key),
+        "api_key_masked": mask(key),
+        "model": ((row.ollama_model if row else "") or "") or DEFAULT_OLLAMA_MODEL,
+    }
+
+
+@router.post("/api/ollama")
+async def save_ollama(
+    req: OllamaConfig, repo: TenantRepo = Depends(get_tenant_repo)
+) -> dict:
+    if req.api_key is not None:
+        await save_integration_secrets(
+            repo.db, repo.user_id, ollama_api_key=req.api_key
+        )
+    model = req.model.strip() if req.model is not None else None
+    await _apply_config(repo, {"ollama_model": model or None})
+    await add_log(
+        repo.db, repo.user_id, "SETTINGS", "Сохранены настройки Ollama Cloud", "SUCCESS"
+    )
+    return await get_ollama(repo)
+
+
+@router.get("/api/llm-provider")
+async def get_llm_provider(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    row, secrets = await _secrets(repo)
+    provider = (row.llm_provider if row else "") or "openrouter"
+    return {
+        "provider": provider,
+        # готовность каждого — чтобы переключатель мог сказать, чего не хватает
+        "has_openrouter_key": bool(secrets.get("openrouter_api_key")),
+        "has_ollama_key": bool(secrets.get("ollama_api_key")),
+    }
+
+
+@router.post("/api/llm-provider")
+async def save_llm_provider(
+    req: LLMProviderChoice, repo: TenantRepo = Depends(get_tenant_repo)
+) -> dict:
+    """Активный провайдер — на весь кабинет, включая «Сводку».
+
+    Ollama без ключа не включается: иначе каждый следующий прогон молча
+    пропускал бы разбор, и узнал бы об этом владелец по пустой ленте.
+    """
+    _, secrets = await _secrets(repo)
+    if req.provider == "ollama" and not secrets.get("ollama_api_key"):
+        raise HTTPException(
+            status_code=400,
+            detail="Сначала сохраните ключ Ollama Cloud — без него писать нечем",
+        )
+    await _apply_config(repo, {"llm_provider": req.provider})
+    names = {"openrouter": "OpenRouter", "ollama": "Ollama Cloud"}
+    await add_log(
+        repo.db,
+        repo.user_id,
+        "SETTINGS",
+        f"Активный провайдер ИИ: {names[req.provider]}",
+        "SUCCESS",
+    )
+    return await get_llm_provider(repo)
+
+
+# --------------------------------------------------------------------------
 # Пересылка ботом
 # --------------------------------------------------------------------------
 
@@ -241,6 +328,11 @@ async def reveal_openrouter_key(repo: TenantRepo = Depends(get_tenant_repo)) -> 
     return await _reveal(repo, "openrouter_api_key", "ключ OpenRouter")
 
 
+@router.post("/api/ollama/reveal")
+async def reveal_ollama_key(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    return await _reveal(repo, "ollama_api_key", "ключ Ollama Cloud")
+
+
 @router.post("/api/telegram-forward/reveal")
 async def reveal_bot_token(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
     return await _reveal(repo, "telegram_bot_token", "токен Telegram-бота")
@@ -276,4 +368,48 @@ async def openrouter_models(
         ) from exc
     # наружу — только то, что нужно выпадающему списку
     items = [{"id": m.get("id"), "name": m.get("name")} for m in models if m.get("id")]
+    return {"total": len(items), "models": items}
+
+
+OLLAMA_TAGS_URL = "https://ollama.com/api/tags"
+
+
+async def get_ollama_model_lister():
+    """Список моделей Ollama Cloud (`/api/tags`). Зависимостью — тест не
+    ходит в сеть."""
+    import httpx
+
+    async def lister(api_key: str) -> list[dict]:
+        headers = {"Authorization": f"Bearer {api_key}"}
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            resp = await client.get(OLLAMA_TAGS_URL, headers=headers)
+            resp.raise_for_status()
+            return resp.json().get("models", [])
+
+    return lister
+
+
+@router.get("/api/ollama/models")
+async def ollama_models(
+    repo: TenantRepo = Depends(get_tenant_repo),
+    lister=Depends(get_ollama_model_lister),
+) -> dict:
+    """Каталог моделей облака — ключом тенанта. Не загрузился — интерфейс
+    даёт ввести ID вручную, поэтому отказ здесь понятный, а не 500."""
+    _, secrets = await _secrets(repo)
+    key = secrets.get("ollama_api_key", "")
+    if not key:
+        raise HTTPException(status_code=400, detail="Ключ Ollama Cloud не задан")
+    try:
+        models = await lister(key)
+    except Exception as exc:  # сбой чужого сервиса — 502, а не наша 500
+        # текст исключения httpx несёт адрес, но не заголовки — и всё равно
+        # наружу уходит только имя класса: ключ в ответ попасть не должен
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama Cloud не ответил ({type(exc).__name__}). "
+            "Введите ID модели вручную.",
+        ) from exc
+    names = [m.get("name") or m.get("model") for m in models if isinstance(m, dict)]
+    items = [{"id": n, "name": n} for n in names if n]
     return {"total": len(items), "models": items}

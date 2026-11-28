@@ -17,8 +17,9 @@
 2 млн токенов были единственным ограничением, которого он не выбирал: на
 пределе AI молча выключался.
 
-Вызывающий API инъекцируется (`caller`): тесты офлайн; дефолтный
-`openrouter_caller` — httpx c Bearer-ключом (расшифрованным из
+Вызывающий API инъекцируется (`caller`): тесты офлайн; дефолтный строит
+`llm_caller_for` по активному провайдеру кабинета (15.2) — `openrouter_caller`
+или `ollama_caller`, оба httpx c Bearer-ключом (расшифрованным из
 Integration, 3.4) и usage из ответа (для списания). Ошибки API — в
 журнал (порт try/except оригинала); текст исключения пойдёт через
 redact в задаче 4.6.
@@ -32,12 +33,21 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql, sqlite
 
-from app.models import Integration, LLMUsage, LLMUsageSlice
+from app.models import LLM_PROVIDERS, Integration, LLMUsage, LLMUsageSlice
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log, redact
 from app.services.telegram_markup import MARKUP_RULES
 
 MAX_REQUEST_CHARS = 48_000
+# Тайм-аут HTTP-вызова модели — один на оба провайдера: потолок разбора у
+# воркера (LLM_TIMEOUT) рассчитан на него.
+LLM_HTTP_TIMEOUT = 45.0
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Облако Ollama — OpenAI-совместимый путь; адрес не настраивается, поэтому и
+# проверки SSRF, как у base_url OpenRouter, ему не нужно.
+OLLAMA_BASE_URL = "https://ollama.com/v1"
+# Модель Ollama по умолчанию, если владелец не выбрал свою.
+DEFAULT_OLLAMA_MODEL = "gpt-oss:120b"
 DEFAULT_SYSTEM_PROMPT = (
     "Выдели ключевую суть сообщений, ключевые технологии, условия и теги. Будь краток."
 )
@@ -232,10 +242,15 @@ async def process_messages_batch_with_llm(
     integration = (
         await db.execute(select(Integration).where(Integration.user_id == user_id))
     ).scalar_one_or_none()
-    # порт гейта оригинала: is_enabled + api_key
+    # порт гейта оригинала: is_enabled + api_key. `openrouter_enabled` с 15.2
+    # значит «обработка ИИ включена» для любого провайдера; ключ — активного.
+    # Нет ключа у активного — так же, как раньше без ключа OpenRouter: в
+    # другого провайдера за спиной владельца не уходим.
     if integration is None or not integration.openrouter_enabled:
         return None
-    api_key = integration_secrets(integration).get("openrouter_api_key", "").strip()
+    secrets = integration_secrets(integration)
+    provider = active_provider(integration)
+    api_key = active_api_key(integration, secrets)
     if not api_key or not messages:
         if require_success and not api_key:
             raise RuntimeError("LLM enabled without API key")
@@ -264,11 +279,7 @@ async def process_messages_batch_with_llm(
         return None
 
     if caller is None:
-        caller = openrouter_caller(
-            api_key=api_key,
-            base_url=integration.openrouter_base_url,
-            model=integration.openrouter_model,
-        )
+        caller = llm_caller_for(integration, secrets)
 
     effective_prompt = (custom_prompt or "").strip() or (
         DEFAULT_REDUCE_PROMPT if verdicts else DEFAULT_SYSTEM_PROMPT
@@ -279,7 +290,7 @@ async def process_messages_batch_with_llm(
         effective_prompt = f"{effective_prompt}\n\n{MARKUP_RULES}"
     key = "каналы" if verdicts else "post"
     payload: dict = {
-        "model": integration.openrouter_model,
+        "model": active_model(integration),
         "messages": [
             {"role": "system", "content": effective_prompt},
             {
@@ -289,7 +300,10 @@ async def process_messages_batch_with_llm(
         ],
     }
 
-    if schema is not None:
+    if schema is not None and provider == "openrouter":
+        # Облако Ollama structured output не умеет: схема туда не уходит,
+        # формат держит контракт в промпте и терпимый разбор (findings).
+        #
         # Строгий режим: провайдер САМ не даст модели ответить мимо схемы —
         # ни обёрткой в ограждение, ни пояснением, ни оборванной структурой.
         # `require_parameters` обязателен: без него OpenRouter спокойно уводит
@@ -362,11 +376,13 @@ async def process_messages_batch_with_llm(
         await add_log(
             db,
             user_id,
-            "OPENROUTER_ERROR",
+            "OLLAMA_ERROR" if provider == "ollama" else "OPENROUTER_ERROR",
             f"Ошибка обработки батча через LLM: {e}",
             status="ERROR",
         )
-        logger.warning("ошибка OpenRouter для тенанта %s: %s", user_id, redact(str(e)))
+        logger.warning(
+            "ошибка LLM (%s) для тенанта %s: %s", provider, user_id, redact(str(e))
+        )
         if require_success:
             raise RuntimeError(
                 "LLM analysis failed; original messages retained for retry"
@@ -388,6 +404,65 @@ async def process_messages_batch_with_llm(
     return analysis
 
 
+def active_provider(integration: Integration) -> str:
+    """Активный провайдер кабинета; неизвестное значение — OpenRouter."""
+    value = getattr(integration, "llm_provider", None) or "openrouter"
+    return value if value in LLM_PROVIDERS else "openrouter"
+
+
+def active_model(integration: Integration) -> str:
+    """Модель активного провайдера: у каждого своя, общей нет."""
+    if active_provider(integration) == "ollama":
+        return (integration.ollama_model or "").strip() or DEFAULT_OLLAMA_MODEL
+    return integration.openrouter_model
+
+
+def active_api_key(integration: Integration, secrets: dict[str, str]) -> str:
+    """Расшифрованный ключ активного провайдера (пустая строка — ключа нет)."""
+    name = (
+        "ollama_api_key"
+        if active_provider(integration) == "ollama"
+        else "openrouter_api_key"
+    )
+    return (secrets.get(name) or "").strip()
+
+
+def llm_caller_for(
+    integration: Integration, secrets: dict[str, str], *, transport=None
+):
+    """Единая фабрика вызова модели по активному провайдеру (15.2).
+
+    Все места, где пишется текст, берут вызов отсюда, а не строят
+    `openrouter_caller` сами: иначе переключатель на «Интеграции» менял бы
+    провайдера у одних шагов и не менял у других.
+    """
+    api_key = active_api_key(integration, secrets)
+    if active_provider(integration) == "ollama":
+        return ollama_caller(
+            api_key=api_key, model=active_model(integration), transport=transport
+        )
+    return openrouter_caller(
+        api_key=api_key,
+        base_url=integration.openrouter_base_url,
+        model=integration.openrouter_model,
+        transport=transport,
+    )
+
+
+def _completion(data: dict) -> tuple[str, int]:
+    """Текст и токены из ответа OpenAI-совместимого /chat/completions."""
+    choices = data.get("choices") or [{}]
+    content = (choices[0].get("message", {}).get("content") or "").strip()
+    usage = data.get("usage") or {}
+    tokens = usage.get("total_tokens")
+    if tokens is None:
+        # не у всех совместимых API есть итог — тогда сумма частей
+        tokens = (usage.get("prompt_tokens") or 0) + (
+            usage.get("completion_tokens") or 0
+        )
+    return content, int(tokens or 0)
+
+
 def openrouter_caller(*, api_key: str, base_url: str, model: str, transport=None):
     """Дефолтный вызывающий OpenRouter: Bearer-ключ, /chat/completions;
     из ответа берутся и текст, и usage.total_tokens (для списания)."""
@@ -400,19 +475,45 @@ def openrouter_caller(*, api_key: str, base_url: str, model: str, transport=None
             "X-Title": "Telegram MTProto Monitor",
         }
         async with httpx.AsyncClient(
-            timeout=45.0, follow_redirects=False, transport=transport
+            timeout=LLM_HTTP_TIMEOUT, follow_redirects=False, transport=transport
         ) as client:
             resp = await client.post(
-                f"{(base_url or 'https://openrouter.ai/api/v1').rstrip('/')}"
-                "/chat/completions",
+                f"{(base_url or OPENROUTER_BASE_URL).rstrip('/')}/chat/completions",
                 headers=headers,
                 json=payload,
             )
             resp.raise_for_status()
-            data = resp.json()
-            choices = data.get("choices") or [{}]
-            content = choices[0].get("message", {}).get("content", "").strip()
-            tokens = data.get("usage", {}).get("total_tokens", 0)
-            return content, tokens
+            return _completion(resp.json())
+
+    return caller
+
+
+def ollama_caller(*, api_key: str, model: str, transport=None):
+    """Вызывающий Ollama Cloud: тот же контракт `caller(payload) -> (text,
+    tokens)`, OpenAI-совместимый `/v1/chat/completions` с Bearer-ключом.
+
+    Structured output облако не поддерживает: `response_format` со схемой и
+    маршрутизация OpenRouter (`provider`) снимаются ДО отправки — здесь, а не
+    только у вызывающего, чтобы ни один будущий путь не прислал их сюда.
+    """
+
+    async def caller(payload: dict) -> tuple[str, int]:
+        body = {
+            k: v for k, v in payload.items() if k not in ("response_format", "provider")
+        }
+        body["model"] = body.get("model") or model or DEFAULT_OLLAMA_MODEL
+        body["stream"] = False
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(
+            timeout=LLM_HTTP_TIMEOUT, follow_redirects=False, transport=transport
+        ) as client:
+            resp = await client.post(
+                f"{OLLAMA_BASE_URL}/chat/completions", headers=headers, json=body
+            )
+            resp.raise_for_status()
+            return _completion(resp.json())
 
     return caller

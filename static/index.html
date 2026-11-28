@@ -313,10 +313,13 @@
         </div>
       </div>
 
-      <!-- ==================== OPENROUTER AI CARD ==================== -->
+      <!-- ==================== LLM PROVIDER SWITCH (15.2) ==================== -->
+      <!-- Провайдер выбирается на весь кабинет: через него пишется весь текст.
+           Тумблер «AI Обработка» живёт здесь же — он включает разбор для
+           любого провайдера, а не только для OpenRouter. -->
       <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
         <div class="card-header">
-          <div class="card-title">OpenRouter LLM</div>
+          <div class="card-title">ИИ-провайдер</div>
           <div class="u-d-flex u-items-center u-gap-sm">
             <span class="u-fs-eyebrow-sm u-c-body-mid">AI Обработка:</span>
             <label class="switch" title="Включить автоматическую AI-обработку сообщений перед отправкой">
@@ -324,6 +327,25 @@
               <span class="slider"></span>
             </label>
           </div>
+        </div>
+
+        <div class="form-group u-mb-0">
+          <label for="llmProviderSelect">Активный провайдер:</label>
+          <select id="llmProviderSelect" class="u-bg-canvas-soft">
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama Cloud</option>
+          </select>
+          <p id="llmProviderStatus" class="u-fs-caption u-mt-xs"></p>
+          <p class="u-fs-caption u-c-body-mid u-mt-xs">
+            Через активного провайдера пишется текст во всём кабинете, включая «Сводку». Ollama Cloud не поддерживает строгую JSON-схему ответа: формат держит промпт, а разбор ответа терпим к обёрткам.
+          </p>
+        </div>
+      </div>
+
+      <!-- ==================== OPENROUTER AI CARD ==================== -->
+      <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
+        <div class="card-header">
+          <div class="card-title">OpenRouter LLM</div>
         </div>
 
         <div class="u-d-grid u-gtc-1_25fr-0_85fr u-gap-lg u-items-start u-mb-lg">
@@ -374,6 +396,50 @@
         <div class="u-d-flex u-gap-sm u-mt-sm">
           <button id="saveOpenRouterBtn" class="btn btn-primary u-flex-1" >Сохранить настройки OpenRouter</button>
           <button id="testOpenRouterBtn" class="btn btn-secondary">Тест OpenRouter</button>
+        </div>
+      </div>
+
+      <!-- ==================== OLLAMA CLOUD CARD (15.2) ==================== -->
+      <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
+        <div class="card-header">
+          <div class="card-title">Ollama Cloud</div>
+        </div>
+
+        <div class="form-group u-pos-relative">
+          <label for="ollamaModel">Модель (Model):</label>
+          <div class="u-d-flex u-gap-sm u-items-center">
+            <div class="u-pos-relative u-flex-1">
+              <input type="text" id="ollamaModel" name="ollama_model" placeholder="Поиск модели или ID вручную (gpt-oss:120b)..." spellcheck="false" autocomplete="off" class="u-w-full">
+              <div id="ollamaModelsDropdown" class="autocomplete-dropdown u-top-full u-mt-xxs" ></div>
+            </div>
+            <button type="button" id="refreshOllamaModelsBtn" class="btn btn-secondary btn-icon-sm u-h-38 u-w-38 u-p-0 u-fsh-0" title="Загрузить список моделей Ollama Cloud" >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
+            </button>
+          </div>
+          <p id="ollamaModelsStatus" class="u-fs-caption u-c-body-mid u-mt-xs"></p>
+        </div>
+
+        <div class="form-group">
+          <label for="ollamaApiKey">API Ключ Ollama Cloud:</label>
+          <div class="u-d-flex u-gap-sm">
+            <input type="password" id="ollamaApiKey" name="ollama_api_key" autocomplete="new-password" placeholder="Ключ из ollama.com/settings/keys" spellcheck="false" class="u-flex-1">
+            <button type="button" id="toggleOllamaKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
+            <button type="button" id="clearOllamaKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
+          </div>
+          <p id="ollamaKeyStatus" class="u-fs-caption u-mt-xs"></p>
+          <p class="u-fs-caption u-c-body-mid u-mt-xs">
+            Ключ хранится в базе данных в зашифрованном виде. Получить ключ: <a href="https://ollama.com/settings/keys" target="_blank" class="u-c-accent-blue-deep u-td-underline">ollama.com/settings/keys</a>. Ollama пишет только текст; классификация постов всегда идёт через OpenRouter.
+          </p>
+        </div>
+
+        <div id="ollamaTestResultBox" hidden class="u-p-md u-bg-canvas-soft u-bd-1-solid-hairline u-rad-sm u-mb-lg">
+          <div class="u-fs-eyebrow-sm u-fw-600 u-tt-uppercase u-c-accent-green-deep u-mb-xs">Ответ модели Ollama Cloud:</div>
+          <div id="ollamaTestResultText" class="u-fs-body-sm u-c-ink u-ws-pre-wrap u-lh-1_5"></div>
+        </div>
+
+        <div class="u-d-flex u-gap-sm u-mt-sm">
+          <button id="saveOllamaBtn" class="btn btn-primary u-flex-1" >Сохранить настройки Ollama</button>
+          <button id="testOllamaBtn" class="btn btn-secondary">Тест Ollama</button>
         </div>
       </div>
 
