@@ -113,6 +113,21 @@ const OUTCOME_SHORT = {
   error: 'ошибка, см. журнал',
 };
 
+// Бейдж типа действия (15.1). Классы — целыми именами, а не склейкой
+// `kind-badge-${kind}`: по склейке свип стилей (test_138) не видит, кто носит
+// правило. Неизвестный тип показывается как есть, а не как «Сводка»: молча
+// перекрашенный тип скрыл бы ошибку данных.
+const KIND_BADGE = {
+  digest: { label: 'Сводка', cls: 'kind-badge kind-badge-digest' },
+  commenter: { label: 'Комментатор', cls: 'kind-badge kind-badge-commenter' },
+};
+
+function kindBadge(s) {
+  const kind = s.action_kind || 'digest';
+  const badge = KIND_BADGE[kind] || { label: kind, cls: 'kind-badge' };
+  return html`<span class="${badge.cls}">${badge.label}</span>`;
+}
+
 function renderSources() {
   sourcesCount.textContent = currentSources.length;
   tabSourcesCount.textContent = currentSources.length;
@@ -129,6 +144,7 @@ function renderSources() {
   sourcesList.innerHTML = currentSources.map(s => html`
     <div class="monitor-row-card ${s.is_active ? '' : 'inactive'}" id="source-${s.public_id}">
       <div class="channel-main-info">
+        ${raw(kindBadge(s))}
         <div class="channel-title" title="${s.title}">${s.title}</div>
         <div class="channel-target">${s.channels.length} канал(ов)</div>
       </div>

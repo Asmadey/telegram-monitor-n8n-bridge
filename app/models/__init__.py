@@ -196,6 +196,13 @@ class Monitor(Base):
     assembly_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, default="prompt", server_default="prompt"
     )
+    # Тип действия источника (15.1): `digest` — сводка (Фаза 11), `commenter` —
+    # комментарий под постом канала (Фаза 15). Колонка, а не вывод из набора
+    # полей: без явной метки воркер разобрал бы Комментатор как сводку. После
+    # создания не меняется — у типов разные настройки и разный журнал.
+    action_kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="digest", server_default="digest"
+    )
     # Флажок «Применить HTML-разметку» (13.27): сервис дописывает к промпту
     # итогового шага правила оформления для Telegram. Умолчание — выключен:
     # включённый без спроса поменял бы вывод источникам, чей промпт уже

@@ -1018,7 +1018,13 @@ class Worker:
         now = _utcnow()
         deadline = asyncio.get_running_loop().time() + TICK_BUDGET
         monitors = list(
-            await db.scalars(select(Monitor.id).where(Monitor.is_active.is_(True)))
+            await db.scalars(
+                select(Monitor.id).where(
+                    Monitor.is_active.is_(True),
+                    # Комментатор живёт от push-обновлений (15.7), а не от часов
+                    Monitor.action_kind == "digest",
+                )
+            )
         )
         polled = 0
         for monitor_id in monitors:
