@@ -31,7 +31,13 @@ from conftest import act_as
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Файл переименован в 11.7 вместе с самим понятием: канал стал входом
 # источника, а не объектом. Свип смотрит на модуль источников.
-CHANNELS_JS = (ROOT / "static" / "js" / "sources.js").read_text(encoding="utf-8")
+# Кнопки карточки строит `sourceActionsMarkup` в `render.js` (15.11: у
+# Комментатора их другой набор, и разметка исполняется в node test_180),
+# поэтому контракт сверяется по обоим модулям, а не по одному.
+CHANNELS_JS = "\n".join(
+    (ROOT / "static" / "js" / name).read_text(encoding="utf-8")
+    for name in ("sources.js", "render.js")
+)
 INDEX_HTML = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
 
 

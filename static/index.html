@@ -210,7 +210,19 @@
           </div>
           <button id="closeAddSourceBtn" class="btn btn-secondary btn-sm">✕ Закрыть</button>
         </div>
-        <form id="addSourceForm">
+        <!-- Первый шаг — тип (15.11): от него зависит набор полей, и после
+             создания тип не меняется. Формы скрыты разметкой до выбора. -->
+        <div id="sourceKindStep" class="form-group">
+          <span class="u-fs-caption u-fw-500 u-c-ink">Тип источника — после создания не меняется:</span>
+          <div class="u-d-flex u-gap-sm u-mt-xs u-wrap-wrap">
+            <button type="button" class="btn btn-secondary btn-sm" data-source-kind="digest">Сводка</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-source-kind="commenter">Комментатор</button>
+          </div>
+          <p class="u-fs-caption u-c-body-mid u-mt-xs">
+            Сводка — по расписанию разбирает новые посты каналов и присылает итог в ленту и бота. Комментатор — пишет комментарий под новым постом канала от вашего Telegram-аккаунта.
+          </p>
+        </div>
+        <form id="addSourceForm" hidden>
           <div class="form-group">
             <label for="sourceTitle">Название источника:</label>
             <input type="text" id="sourceTitle" placeholder="Вакансии продаж" required spellcheck="false">
@@ -263,6 +275,22 @@
             </p>
           </div>
           <button type="submit" class="btn btn-primary btn-block">Создать источник</button>
+        </form>
+        <form id="addCommenterForm" hidden>
+          <div class="form-group">
+            <label for="commenterTitle">Название источника:</label>
+            <input type="text" id="commenterTitle" placeholder="Комментарии в каналах про ИИ" required spellcheck="false">
+          </div>
+          <!-- Поля Комментатора строит commenterFieldsMarkup (render.js) -->
+          <div id="addCommenterFields"></div>
+          <div class="form-group">
+            <label for="commenterStopWords">Стоп-слова (по одному на строку):</label>
+            <textarea id="commenterStopWords" rows="3" placeholder="вакансия&#10;розыгрыш" class="u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-rs-vertical"></textarea>
+            <p class="u-fs-caption u-c-body-mid u-mt-xs">
+              Пост со стоп-словом остаётся без комментария и до модели не доходит.
+            </p>
+          </div>
+          <button type="submit" class="btn btn-primary btn-block">Создать Комментатор</button>
         </form>
       </div>
 
@@ -604,7 +632,7 @@
             <label for="editSourceTitle">Название источника:</label>
             <input type="text" id="editSourceTitle" spellcheck="false">
           </div>
-          <div class="form-group">
+          <div class="form-group" data-digest-only>
             <label for="editSourceInterval">Интервал опроса:</label>
             <select id="editSourceInterval">
               <option value="15">Каждые 15 минут</option>
@@ -620,8 +648,11 @@
 
         <div class="form-group">
           <label>Каналы источника <span id="editChannelsCount" class="tab-badge">0</span></label>
-          <p class="u-fs-caption u-c-body-mid u-m-xs-0-sm">
+          <p class="u-fs-caption u-c-body-mid u-m-xs-0-sm" data-digest-only>
             У каждого канала свой лимит постов и свой промпт извлечения: шумный канал публикует полсотни постов в день, тихий — пять, и искать в них надо разное.
+          </p>
+          <p class="u-fs-caption u-c-body-mid u-m-xs-0-sm" data-commenter-only hidden>
+            Канал включается сам, когда проверка подтвердит, что под его постами можно писать от вашего аккаунта. Пока проверка не прошла, канал выключен, а причина видна в его строке.
           </p>
           <div id="editChannelsList"></div>
           <div class="u-d-flex u-gap-sm u-mt-sm u-items-flex-end">
@@ -634,7 +665,7 @@
           </div>
         </div>
 
-        <div class="form-group">
+        <div class="form-group" data-digest-only>
           <label for="editSourceAssemblyMode">Как собрать итог:</label>
           <select id="editSourceAssemblyMode">
             <option value="prompt">Промптом оформления (модель)</option>
@@ -644,7 +675,7 @@
             Шаблон: каждый канал отвечает данными по схеме, а итог собирает код — дубли между каналами убираются, вид одинаков всегда, второй запрос к модели не нужен. Промпт: итог сочиняет модель по вашему тексту ниже.
           </p>
         </div>
-        <div class="form-group">
+        <div class="form-group" data-digest-only>
           <div class="u-d-flex u-items-center u-gap-sm">
             <label class="switch" title="Правила оформления для Telegram — от сервиса">
               <input type="checkbox" id="editSourceHtmlMarkup">
@@ -656,6 +687,9 @@
             Сервис допишет к промпту итогового шага правила оформления для Telegram: какие теги можно, что закрывать, что экранировать. Свой формат в промпте тогда описывать не нужно. Действует в режиме «Промптом оформления»: шаблон оформляет код.
           </p>
         </div>
+        <!-- Настройки Комментатора строит commenterFieldsMarkup (render.js) -->
+        <div id="editCommenterFields" data-commenter-only hidden></div>
+
         <div class="form-group">
           <label for="editSourceStopWords">Стоп-слова (по одному на строку):</label>
           <textarea id="editSourceStopWords" rows="3" placeholder="разработчик" class="u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-rs-vertical"></textarea>
@@ -664,12 +698,29 @@
           </p>
         </div>
 
-        <div class="form-group">
+        <div class="form-group" data-digest-only>
           <label for="editSourceAnswerPrompt">Промпт оформления ответа:</label>
           <textarea id="editSourceAnswerPrompt" rows="6" placeholder="Как свести находки со всех каналов и оформить итог" class="u-w-full u-minh-140 u-bd-1-solid-hairline u-rad-xs u-p-md-md u-ff-inherit u-fs-body-sm u-lh-1_5 u-rs-vertical"></textarea>
           <p class="u-fs-caption u-c-body-mid u-mt-xs">
             Второй шаг прогона: после разбора каналов модель получает найденное и собирает из него итоговое сообщение — то, что придёт в ленту и в бота. Что искать — задаётся у каждого канала отдельно; здесь только вид ответа. Пусто — оформления не будет: у источника с одним каналом уйдёт результат разбора как есть, у источника с несколькими их сведёт стандартный промпт.
           </p>
+        </div>
+
+        <div id="commenterJournal" class="form-group" data-commenter-only hidden>
+          <div class="u-d-flex u-items-center u-justify-space-between u-gap-sm u-wrap-wrap">
+            <label for="commenterJournalStatus" class="u-mb-0">Журнал — последние 100 записей</label>
+            <select id="commenterJournalStatus" class="u-w-180">
+              <option value="">Все статусы</option>
+              <option value="skipped">Пропущен</option>
+              <option value="awaiting">Ждёт подтверждения</option>
+              <option value="sent">Отправлен</option>
+              <option value="replaced">Заменён</option>
+              <option value="not_replaced">Не заменён</option>
+              <option value="rejected">Отклонён</option>
+              <option value="error">Ошибка</option>
+            </select>
+          </div>
+          <div id="commenterJournalList" class="u-mt-sm"></div>
         </div>
       </div>
       <div class="modal-footer">

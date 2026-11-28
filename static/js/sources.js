@@ -12,7 +12,7 @@
 // канала пишет его владелец, а не сервис (0.4).
 
 import { apiFetch, apiGet } from './api.js';
-import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, showToast, openModalAnimated, closeModalAnimated } from './render.js';
+import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
 import { withSecret, clearSecret, fillSecretField } from './secrets.js';
 import { setFilterChatOptions } from './messages.js';
 
@@ -24,6 +24,9 @@ const addSourceDrawer = document.getElementById('addSourceDrawer');
 const toggleAddSourceBtn = document.getElementById('toggleAddSourceBtn');
 const closeAddSourceBtn = document.getElementById('closeAddSourceBtn');
 const addSourceForm = document.getElementById('addSourceForm');
+const sourceKindStep = document.getElementById('sourceKindStep');
+const addCommenterForm = document.getElementById('addCommenterForm');
+const addCommenterFields = document.getElementById('addCommenterFields');
 
 const sourceModal = document.getElementById('sourceModal');
 const sourceModalTitle = document.getElementById('sourceModalTitle');
@@ -37,6 +40,9 @@ const editChannelsCount = document.getElementById('editChannelsCount');
 const newChannelTarget = document.getElementById('newChannelTarget');
 const addChannelBtn = document.getElementById('addChannelBtn');
 const saveSourceBtn = document.getElementById('saveSourceBtn');
+const editCommenterFields = document.getElementById('editCommenterFields');
+const commenterJournalStatus = document.getElementById('commenterJournalStatus');
+const commenterJournalList = document.getElementById('commenterJournalList');
 
 // Webhook n8n (живёт на вкладке «Интеграция», обслуживается отсюда)
 const webhookUrlInput = document.getElementById('webhookUrl');
@@ -56,13 +62,117 @@ let editing = null;
 toggleAddSourceBtn.addEventListener('click', () => {
   const isOpen = addSourceDrawer.classList.toggle('open');
   toggleAddSourceBtn.textContent = isOpen ? '✕ Закрыть форму' : '+ Создать источник';
-  if (isOpen) document.getElementById('sourceTitle').focus();
+  if (isOpen) chooseSourceKind(null);
 });
 
-closeAddSourceBtn.addEventListener('click', () => {
+// Первый шаг создания — тип (15.11). Формы скрыты разметкой, пока тип не
+// выбран: поля Сводки и Комментатора разные, и показывать их вперемешку
+// значит спрашивать интервал у того, у кого его нет.
+function chooseSourceKind(kind) {
+  for (const button of sourceKindStep.querySelectorAll('[data-source-kind]')) {
+    const chosen = button.dataset.sourceKind === kind;
+    button.classList.toggle('btn-primary', chosen);
+    button.classList.toggle('btn-secondary', !chosen);
+  }
+  addSourceForm.hidden = kind !== 'digest';
+  addCommenterForm.hidden = kind !== 'commenter';
+  if (kind === 'digest') document.getElementById('sourceTitle').focus();
+  if (kind === 'commenter') void prepareCommenterForm();
+}
+
+sourceKindStep.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-source-kind]');
+  if (button) chooseSourceKind(button.dataset.sourceKind);
+});
+
+// Умолчания и доступность режимов — с сервера и каждый раз заново: бота
+// могли подключить на «Интеграции» минуту назад.
+async function loadCommenterDefaults() {
+  const res = await apiGet('/api/commenter/defaults');
+  if (!res.ok) throw new Error('Не удалось загрузить настройки Комментатора');
+  return res.json();
+}
+
+async function prepareCommenterForm() {
+  addCommenterFields.innerHTML = html`<div class="u-c-mute u-fs-caption u-p-sm-0">Загрузка…</div>`;
+  try {
+    const defaults = await loadCommenterDefaults();
+    addCommenterFields.innerHTML = commenterFieldsMarkup(null, defaults, 'add');
+    void fillModelList(addCommenterFields);
+    document.getElementById('commenterTitle').focus();
+  } catch (e) {
+    addCommenterFields.innerHTML = '';
+    showToast(e.message, true);
+  }
+}
+
+// Список моделей активного провайдера — в <datalist>: поиск по вводу даёт
+// сам браузер, и ID, которого нет в списке, вписывается вручную. Список не
+// загрузился — поле остаётся обычным вводом, это не ошибка формы.
+async function fillModelList(container) {
+  const list = container.querySelector('[data-models]');
+  if (!list) return;
+  try {
+    const provider = await apiGet('/api/llm-provider');
+    const name = provider.ok ? (await provider.json()).provider : 'openrouter';
+    const res = await apiGet(name === 'ollama' ? '/api/ollama/models' : '/api/openrouter/models');
+    if (!res.ok) return;
+    const data = await res.json();
+    list.innerHTML = (data.models || []).map(m => html`<option value="${m.id}">${m.name || m.id}</option>`).join('');
+  } catch (e) {
+    /* без списка поле остаётся ручным вводом */
+  }
+}
+
+// ✏️: поле только для чтения, пока карандаш не нажат. Сохраняется вместе с
+// формой — отдельной кнопки «сохранить промпт» нет.
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-unlock]');
+    if (!button) return;
+    const field = container.querySelector(`[data-cf="${button.dataset.unlock}"]`);
+    if (!field) return;
+    field.readOnly = false;
+    field.focus();
+    button.hidden = true;
+  });
+}
+
+// Поля Комментатора из формы — тем же набором имён, что принимает сервер.
+// Числа проверяет сервер; здесь только пустое поле не превращается в NaN.
+function collectCommenterFields(container) {
+  if (!container.querySelector('[data-cf]')) {
+    throw new Error('Настройки Комментатора не загрузились — откройте форму заново');
+  }
+  const field = (name) => container.querySelector(`[data-cf="${name}"]`);
+  const number = (name) => {
+    const value = parseInt(field(name).value, 10);
+    if (!Number.isFinite(value)) throw new Error('Заполните суточный лимит и задержку числами');
+    return value;
+  };
+  const mode = container.querySelector('[data-cf="mode"]:checked');
+  return {
+    mode: mode ? mode.value : 'auto',
+    precheck_enabled: field('precheck_enabled').checked,
+    skip_categories: field('skip_categories').value,
+    writer_model: field('writer_model').value.trim(),
+    writer_prompt: field('writer_prompt').value,
+    daily_limit: number('daily_limit'),
+    delay_min_seconds: number('delay_min_seconds'),
+    delay_max_seconds: number('delay_max_seconds'),
+    replies_enabled: field('replies_enabled').checked,
+    replies_prompt: field('replies_prompt').value,
+  };
+}
+
+closeAddSourceBtn.addEventListener('click', closeAddSourceDrawer);
+
+function closeAddSourceDrawer() {
   addSourceDrawer.classList.remove('open');
   toggleAddSourceBtn.textContent = '+ Создать источник';
-});
+  chooseSourceKind(null);
+  addCommenterFields.innerHTML = '';
+}
 
 export async function loadSources() {
   try {
@@ -113,19 +223,10 @@ const OUTCOME_SHORT = {
   error: 'ошибка, см. журнал',
 };
 
-// Бейдж типа действия (15.1). Классы — целыми именами, а не склейкой
-// `kind-badge-${kind}`: по склейке свип стилей (test_138) не видит, кто носит
-// правило. Неизвестный тип показывается как есть, а не как «Сводка»: молча
-// перекрашенный тип скрыл бы ошибку данных.
-const KIND_BADGE = {
-  digest: { label: 'Сводка', cls: 'kind-badge kind-badge-digest' },
-  commenter: { label: 'Комментатор', cls: 'kind-badge kind-badge-commenter' },
-};
-
+// Бейдж типа действия (15.1): таблица одна на карточку и вкладку «Логи» —
+// `scenarioBadge` в render.js (15.12).
 function kindBadge(s) {
-  const kind = s.action_kind || 'digest';
-  const badge = KIND_BADGE[kind] || { label: kind, cls: 'kind-badge' };
-  return html`<span class="${badge.cls}">${badge.label}</span>`;
+  return scenarioBadge(s.action_kind);
 }
 
 function renderSources() {
@@ -141,6 +242,10 @@ function renderSources() {
     return;
   }
 
+  // У Комментатора нет расписания (15.7: работает от новых постов): вместо
+  // интервала и отсчёта — режим и пауза, если Telegram её назначил. Кнопки
+  // карточки строит sourceActionsMarkup: у Комментатора нет «Запустить» и
+  // «Разобрать заново».
   sourcesList.innerHTML = currentSources.map(s => html`
     <div class="monitor-row-card ${s.is_active ? '' : 'inactive'}" id="source-${s.public_id}">
       <div class="channel-main-info">
@@ -152,6 +257,8 @@ function renderSources() {
       <div class="channel-meta-group">
         <div class="meta-pills-row">${raw(channelChips(s))}</div>
         <div class="meta-timeline-row">
+          ${s.action_kind === 'commenter' ? raw(html`
+          <span class="timeline-segment" title="Режим Комментатора">${commenterStatusText(s, new Date())}</span>`) : raw(html`
           <span class="timeline-segment">${raw(formatIntervalHuman(s.interval_minutes))}</span>
           <span class="timeline-divider">•</span>
           <span class="timeline-segment" title="Время последнего прогона">
@@ -161,21 +268,13 @@ function renderSources() {
           <span class="timeline-next-status ${s.is_active ? 'active' : ''}" title="Расчётное время следующего прогона">
             <span class="pulse-dot ${s.is_active ? '' : 'paused'}"></span>
             <span data-next-run="${s.public_id}">${formatNextRun(s)}</span>
-          </span>
+          </span>`)}
           ${s.stop_words ? raw(html`<span class="timeline-divider">•</span><span class="timeline-segment">стоп-слова заданы</span>`) : ''}
         </div>
       </div>
 
       <div class="channel-actions-group u-d-flex u-items-center u-gap-sm" >
-        <label class="switch" title="Включить / приостановить источник">
-          <input type="checkbox" ${s.is_active ? 'checked' : ''} data-action="toggle" data-source-id="${s.public_id}">
-          <span class="slider"></span>
-        </label>
-        <button class="btn btn-primary btn-sm" data-action="run" data-source-id="${s.public_id}" title="Запустить прогон сейчас">⚡ Запустить</button>
-        <button class="btn btn-secondary btn-sm" data-action="check" data-source-id="${s.public_id}" title="Проверить, что каждый канал открывается и из него читаются сообщения">🩺 Проверить</button>
-        <button class="btn btn-secondary btn-sm" data-action="reparse" data-source-id="${s.public_id}" title="Забыть прочитанное и разобрать посты из окна каналов заново">↺ Разобрать заново</button>
-        <button class="btn btn-secondary btn-icon-sm" data-action="edit" data-source-id="${s.public_id}" title="Каналы, лимиты и промпты">✎</button>
-        <button class="btn btn-danger btn-icon-sm" data-action="delete" data-source-id="${s.public_id}" title="Удалить источник">🗑</button>
+        ${raw(sourceActionsMarkup(s))}
       </div>
     </div>
   `).join('');
@@ -221,8 +320,40 @@ addSourceForm.addEventListener('submit', async (event) => {
     }
     const created = await res.json();
     document.getElementById('sourceTitle').value = '';
-    addSourceDrawer.classList.remove('open');
-    toggleAddSourceBtn.textContent = '+ Создать источник';
+    closeAddSourceDrawer();
+    showToast(`Источник «${created.title}» создан — добавьте в него каналы`);
+    await loadSources();
+    openSourceModal(created.public_id);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+});
+
+// Комментатор создаётся ОДНИМ запросом вместе с настройками: отказ второго
+// запроса оставил бы созданный источник с умолчаниями, а на экране — ошибку.
+addCommenterForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const titleInput = document.getElementById('commenterTitle');
+  const title = titleInput.value.trim();
+  if (!title) return;
+  try {
+    const res = await apiFetch('/api/sources', {
+      method: 'POST',
+      body: {
+        title,
+        action_kind: 'commenter',
+        stop_words: document.getElementById('commenterStopWords').value,
+        commenter: collectCommenterFields(addCommenterFields),
+      },
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Не удалось создать источник');
+    }
+    const created = await res.json();
+    titleInput.value = '';
+    document.getElementById('commenterStopWords').value = '';
+    closeAddSourceDrawer();
     showToast(`Источник «${created.title}» создан — добавьте в него каналы`);
     await loadSources();
     openSourceModal(created.public_id);
@@ -245,7 +376,12 @@ function renderChannelRows() {
     `;
     return;
   }
-  editChannelsList.innerHTML = editing.channels.map(channelRowMarkup).join('');
+  const row = isCommenter(editing) ? commenterChannelRowMarkup : channelRowMarkup;
+  editChannelsList.innerHTML = editing.channels.map(row).join('');
+}
+
+function isCommenter(source) {
+  return Boolean(source) && source.action_kind === 'commenter';
 }
 
 // Сколько браузерный сеанс не повторяет проверку одного источника (13.7).
@@ -335,7 +471,11 @@ function applyCheckVerdicts(channels) {
       mine.check_status = incoming.check_status;
       mine.check_detail = incoming.check_detail;
       mine.checked_at = incoming.checked_at;
+      // канал Комментатора включает и выключает проверка (15.6)
+      mine.is_active = incoming.is_active;
     }
+    const text = row.querySelector('[data-check-text]');
+    if (text) text.textContent = commenterCheckText(incoming);
     const dot = row.querySelector('.check-dot');
     if (!dot) continue;
     const badge = checkBadge(incoming);
@@ -358,12 +498,63 @@ export function openSourceModal(publicId) {
   document.getElementById('editSourceAssemblyMode').value = source.assembly_mode || 'prompt';
   document.getElementById('editSourceHtmlMarkup').checked = Boolean(source.html_markup);
   newChannelTarget.value = '';
+  showFieldsOfKind(source);
   renderChannelRows();
   openModalAnimated(sourceModal);
   // Проверка не ждётся: окно открывается сразу и пригодно к работе, вердикты
   // подъезжают в значки по мере обхода.
   void checkChannelsOnOpen(source.public_id);
 }
+
+// Поля одного типа видны, другого — скрыты разметкой-признаком: у
+// Комментатора нет интервала, сборки итога и промпта оформления, у Сводки —
+// режима, журнала и способа публикации.
+function showFieldsOfKind(source) {
+  const commenter = isCommenter(source);
+  for (const el of sourceModal.querySelectorAll('[data-digest-only]')) el.hidden = commenter;
+  for (const el of sourceModal.querySelectorAll('[data-commenter-only]')) el.hidden = !commenter;
+  editCommenterFields.innerHTML = '';
+  commenterJournalList.innerHTML = '';
+  if (commenter) {
+    commenterJournalStatus.value = '';
+    void prepareCommenterWindow(source.public_id);
+  }
+}
+
+async function prepareCommenterWindow(publicId) {
+  try {
+    const defaults = await loadCommenterDefaults();
+    if (!editing || editing.public_id !== publicId) return;
+    editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit');
+    void fillModelList(editCommenterFields);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+  await loadJournal(publicId);
+}
+
+// Журнал Комментатора: последние сто записей, новые сверху, фильтр по статусу.
+async function loadJournal(publicId) {
+  const status = commenterJournalStatus.value;
+  const query = status ? `?status=${encodeURIComponent(status)}` : '';
+  commenterJournalList.innerHTML = html`<div class="u-c-mute u-fs-caption u-p-sm-0">Загрузка журнала…</div>`;
+  try {
+    const res = await apiGet(`/api/sources/${publicId}/comments${query}`);
+    if (!res.ok) throw new Error('Журнал не загрузился');
+    const data = await res.json();
+    if (!editing || editing.public_id !== publicId) return;
+    const entries = data.entries || [];
+    commenterJournalList.innerHTML = entries.length
+      ? entries.map(commentLogRowMarkup).join('')
+      : html`<div class="u-c-mute u-fs-caption u-p-sm-0">${status ? 'Записей с этим статусом нет.' : 'Записей пока нет: они появятся с первым новым постом включённого канала.'}</div>`;
+  } catch (e) {
+    commenterJournalList.innerHTML = html`<div class="u-c-accent-red u-fs-caption u-p-sm-0">${e.message}</div>`;
+  }
+}
+
+commenterJournalStatus.addEventListener('change', () => {
+  if (editing && isCommenter(editing)) void loadJournal(editing.public_id);
+});
 
 function closeSourceModal() {
   closeModalAnimated(sourceModal);
@@ -382,16 +573,27 @@ addChannelBtn.addEventListener('click', async () => {
   }
   addChannelBtn.disabled = true;
   try {
+    const commenter = isCommenter(editing);
     const res = await apiFetch(`/api/sources/${editing.public_id}/channels`, {
       method: 'POST',
-      body: { chat_target: target, limit: 20, extract_prompt: '' },
+      // У канала Комментатора нет лимита и промпта извлечения; способ
+      // публикации выбирается в строке и сохраняется вместе с окном.
+      body: commenter
+        ? { chat_target: target }
+        : { chat_target: target, limit: 20, extract_prompt: '' },
     });
     const body = await res.json();
     if (!res.ok) throw new Error(body.detail || 'Не удалось добавить канал');
     editing.channels.push(body);
     newChannelTarget.value = '';
     renderChannelRows();
-    showToast('Канал добавлен — задайте лимит и промпт');
+    showToast(commenter
+      ? 'Канал добавлен — он включится, когда пройдёт проверку'
+      : 'Канал добавлен — задайте лимит и промпт');
+    if (commenter) {
+      // Проверку сервер уже поставил вместе с каналом — ждём её вердикт.
+      void waitForVerdicts(editing.public_id, ++checkSession);
+    }
   } catch (e) {
     showToast(e.message, true);
   } finally {
@@ -470,6 +672,13 @@ saveSourceBtn.addEventListener('click', async () => {
   }
   saveSourceBtn.disabled = true;
   try {
+    if (isCommenter(editing)) {
+      await saveCommenter();
+      showToast('Источник сохранён');
+      closeSourceModal();
+      await loadSources();
+      return;
+    }
     const patched = await apiFetch(`/api/sources/${editing.public_id}`, {
       method: 'PATCH',
       body: {
@@ -516,6 +725,38 @@ saveSourceBtn.addEventListener('click', async () => {
     saveSourceBtn.disabled = false;
   }
 });
+
+// Сохранение Комментатора. Настройки — первыми: у них больше всего проверок,
+// и отказ не должен прийти, когда название и каналы уже записаны.
+async function saveCommenter() {
+  const id = editing.public_id;
+  const fail = async (res, fallback) => {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || fallback);
+  };
+  if (editCommenterFields.querySelector('[data-cf]')) {
+    const settings = await apiFetch(`/api/sources/${id}/commenter`, {
+      method: 'PATCH',
+      body: collectCommenterFields(editCommenterFields),
+    });
+    if (!settings.ok) await fail(settings, 'Не удалось сохранить настройки Комментатора');
+  }
+  const patched = await apiFetch(`/api/sources/${id}`, {
+    method: 'PATCH',
+    body: { title: editSourceTitle.value.trim(), stop_words: editSourceStopWords.value },
+  });
+  if (!patched.ok) await fail(patched, 'Не удалось сохранить источник');
+  for (const row of editChannelsList.querySelectorAll('[data-channel-row]')) {
+    const res = await apiFetch(`/api/sources/${id}/channels/${Number(row.dataset.channelRow)}`, {
+      method: 'PATCH',
+      body: {
+        publish_way: row.querySelector('[data-publish-way]').value,
+        placeholder_text: row.querySelector('[data-placeholder-text]').value,
+      },
+    });
+    if (!res.ok) await fail(res, 'Не удалось сохранить канал');
+  }
+}
 
 // --------------------------------------------------------------------------
 // Действия карточки

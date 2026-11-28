@@ -92,6 +92,10 @@ async def test_a_commenter_has_no_manual_digest_run(anon_client, db, user):
 
 def test_the_card_shows_a_kind_badge_above_the_title():
     js = (STATIC / "js" / "sources.js").read_text(encoding="utf-8")
+    # Таблица бейджей одна на карточку и вкладку «Логи» и живёт в render.js
+    # (15.12): подписи и классы ищутся в обоих модулях, место бейджа над
+    # названием — по-прежнему в renderSources.
+    shared = js + (STATIC / "js" / "render.js").read_text(encoding="utf-8")
     css = (STATIC / "css" / "main.css").read_text(encoding="utf-8")
     render = js[js.index("function renderSources()") :]
     render = render[
@@ -107,10 +111,12 @@ def test_the_card_shows_a_kind_badge_above_the_title():
     title = render.find('class="channel-title"')
     assert badge != -1, "на карточке нет бейджа типа"
     for kind in ("digest", "commenter"):
-        assert f"kind-badge kind-badge-{kind}" in js, f"бейдж «{kind}» без класса типа"
+        assert f"kind-badge kind-badge-{kind}" in shared, (
+            f"бейдж «{kind}» без класса типа"
+        )
     assert badge < title, "бейдж типа стоит не над названием источника"
     for label in ("Сводка", "Комментатор"):
-        assert label in js, f"нет подписи бейджа «{label}»"
+        assert label in shared, f"нет подписи бейджа «{label}»"
     for kind in ("digest", "commenter"):
         assert re.search(rf"\.kind-badge-{kind}\b", css), (
             f"у бейджа «{kind}» нет своего цвета в main.css"

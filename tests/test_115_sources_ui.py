@@ -68,8 +68,15 @@ def test_channel_row_carries_its_own_limit_and_prompt():
 
 
 def test_source_is_addressed_by_public_id():
-    """Контракт 9.10: `id` в ответе нет, адресуем по public_id."""
-    source = SOURCES_JS.read_text(encoding="utf-8")
+    """Контракт 9.10: `id` в ответе нет, адресуем по public_id.
+
+    Кнопки карточки с 15.11 строит `sourceActionsMarkup` в `render.js`
+    (у Комментатора другой набор), поэтому смотрятся оба модуля.
+    """
+    source = "\n".join(
+        (JS_DIR / name).read_text(encoding="utf-8")
+        for name in ("sources.js", "render.js")
+    )
     offenders = [
         line.strip()[:90]
         for line in source.splitlines()

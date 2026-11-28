@@ -64,6 +64,7 @@ from app.models import (
 from app.services import outbound
 from app.services.alerts import alert_owner
 from app.services.commenter_listener import ACTION_COMMENTER, FRESH_FOR
+from app.services.commenter_prompts import DEFAULT_REPLY_PROMPT, DEFAULT_WRITER_PROMPT
 from app.services.decisions import (
     DECISIONS_MODEL,
     Verdict,
@@ -122,14 +123,7 @@ DEFER_GRACE = datetime.timedelta(minutes=2)
 MAX_COMMENT_CHARS = 4096
 
 # --- Промпты автора (показывает форма 15.11) -------------------------------
-# Пользовательская часть по умолчанию — если `writer_prompt` пуст.
-DEFAULT_WRITER_PROMPT = (
-    "Ты — живой читатель Telegram-канала и пишешь комментарий под новым "
-    "постом. Отреагируй по сути поста: мысль, уточнение, короткий вопрос или "
-    "согласие с конкретным аргументом. 1–3 коротких предложения, на языке "
-    "поста, разговорно и без пафоса. Не пересказывай пост и не хвали его "
-    "общими словами."
-)
+# Пользовательские части по умолчанию — `commenter_prompts` (их читает и web).
 # Платформенная часть — добавляется ВСЕГДА и идёт ПОСЛЕ промпта пользователя:
 # последнее слово за правилами, которые защищают аккаунт от бана.
 PLATFORM_RULES = (
@@ -156,14 +150,6 @@ RETRY_NO_SKIP = (
     "нужно заменить. Напиши комментарий в том же формате."
 )
 
-# Ответ на ответ (15.10): пользовательская часть по умолчанию — если
-# `replies_prompt` пуст. Платформенная часть та же и так же идёт последней.
-DEFAULT_REPLY_PROMPT = (
-    "Тебе ответили на твоё сообщение в обсуждении Telegram-канала. Ответь "
-    "собеседнику коротко — 1–2 предложения, — вежливо и по сути его реплики, "
-    "на её языке. Не спорь и не переходи на личности, ничего не рекламируй и "
-    "не повторяй свой прошлый комментарий."
-)
 CONTRACT_REPLY = (
     "Ответ — только JSON-объект, без обёртки и текста вокруг:\n"
     '{"skip": false, "reason": "", "comment": "<текст ответа>", '
