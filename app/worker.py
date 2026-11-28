@@ -62,12 +62,14 @@ from app.security.log_redaction import install_log_redaction
 from app.services.alerts import alert_owner
 from app.services.channels import (
     CHECK_DUPLICATE,
+    CHECK_ERROR,
     CHECK_NO_ACCESS,
     CHECK_NO_POSTS,
     CHECK_NOT_FOUND,
     CHECK_OK,
     CHECK_PROBE_LIMIT,
     clean_target,
+    commenter_verdict,
     describe_entity,
     entity_name,
 )
@@ -276,6 +278,24 @@ def _retry_deadline(exc: Exception) -> datetime.datetime:
     if isinstance(deadline, datetime.datetime):
         return _aware(deadline) or deadline
     return _utcnow() + datetime.timedelta(seconds=RETRY_SECONDS)
+
+
+def _commenter_switch(spec: dict, status: str) -> bool | None:
+    """Что проверка делает с выключателем канала Комментатора (15.6).
+
+    - не прошла по существу — выключить: канал не работает, и это видно;
+    - не удалась сама (`error`: сеть, тайм-аут) — не трогать: сбой проверки
+      не повод гасить рабочий канал;
+    - прошла — включить, НО только если прошлая проверка не была успешной.
+      Выключенный после успеха канал выключил человек, и перепроверка не
+      вправе включать его за него. Новый канал (NULL) и канал после отказа
+      выключила проверка — она же и включает.
+    """
+    if status == CHECK_ERROR:
+        return None
+    if status != CHECK_OK:
+        return False
+    return None if spec.get("was_ok") else True
 
 
 class JobDeferred(Exception):
@@ -1175,6 +1195,9 @@ class Worker:
         user_id = source.user_id
         source_id = source.id
         source_title = source.title
+        # Комментатор (15.6) проверяется иначе: ему не читать историю, а
+        # писать под постом — и проверка решает, работает ли канал вообще.
+        commenter = source.action_kind == "commenter"
         channels = list(
             await db.scalars(
                 select(MonitorChannel)
@@ -1216,6 +1239,7 @@ class Worker:
                 "chat_target": c.chat_target,
                 "chat_id": c.chat_id,
                 "name": c.chat_title or c.chat_target,
+                "was_ok": c.check_status == CHECK_OK,
             }
             for c in channels
         ]
@@ -1223,6 +1247,11 @@ class Worker:
         account = (
             await db.scalars(TenantRepo(db, user_id).query(TelegramAccount))
         ).first()
+        handle = (
+            f"@{account.tg_username}"
+            if account is not None and account.tg_username
+            else "подключённого аккаунта"
+        )
 
         async def _flood(exc) -> None:
             """FloodWait — про весь аккаунт: соседний канал упрётся в тот же
@@ -1263,12 +1292,36 @@ class Worker:
                         chat_title=source_title,
                     )
                     return {"status": "flood_wait", "checked": sum(tally.values())}
-                status, detail = await self._verdict(client, entity, spec, trace, taken)
+                if commenter:
+                    verdict = await self._commenter_verdict(
+                        client, entity, spec, taken, handle, _flood
+                    )
+                else:
+                    verdict = await self._verdict(client, entity, spec, trace, taken)
+                if verdict is None:
+                    await add_log(
+                        db,
+                        user_id,
+                        EVENT_CHECK,
+                        f"Проверка «{source_title}» прервана: Telegram просит "
+                        "подождать.",
+                        status="ERROR",
+                        chat_title=source_title,
+                    )
+                    return {"status": "flood_wait", "checked": sum(tally.values())}
+                status, detail = verdict
 
             if status != CHECK_OK:
                 problems.append(f"{spec['name']} — {detail}")
             tally[status] = tally.get(status, 0) + 1
-            await self._record_check(db, spec, entity, status, detail)
+            await self._record_check(
+                db,
+                spec,
+                entity,
+                status,
+                detail,
+                switch=_commenter_switch(spec, status) if commenter else None,
+            )
             # Долгий, но идущий обход обязан выглядеть живым (11.0).
             await self._beat(db)
 
@@ -1336,7 +1389,56 @@ class Worker:
             )
         return CHECK_OK, f"{kind} «{name}» — читается{note}"
 
-    async def _record_check(self, db, spec: dict, entity, status: str, detail: str):
+    async def _commenter_verdict(
+        self, client, entity, spec: dict, taken: dict, handle: str, on_flood
+    ) -> tuple[str, str] | None:
+        """Исход по каналу Комментатора: три условия 15.6 вместо пробы чтения.
+
+        None — FloodWait: обход прекращается целиком, как при разрешении.
+        Отказ Telegram на одном канале — исход `error` этого канала, а не
+        падение проверки остальных.
+        """
+        name = entity_name(entity) or spec["name"]
+        chat_id = int(getattr(entity, "id", 0) or 0)
+        twin = taken.get(chat_id)
+        if twin is not None:
+            return (
+                CHECK_DUPLICATE,
+                f"{describe_entity(entity)} «{name}» уже есть в источнике как "
+                f"«{twin}» — комментарий ушёл бы под пост дважды",
+            )
+        taken[chat_id] = spec["chat_target"]
+        if not getattr(entity, "broadcast", False):
+            return commenter_verdict(entity, None, handle)
+
+        async def _ask():
+            return await _within(
+                self.telegram.discussion_status(client, entity),
+                TELEGRAM_TIMEOUT,
+                f"обсуждение канала {name}",
+            )
+
+        try:
+            status = await flood_guarded_call(_ask, on_flood_wait=on_flood)
+        except Exception as exc:  # noqa: BLE001 — один канал не роняет обход
+            return (
+                CHECK_ERROR,
+                f"канал «{name}»: проверить обсуждение не удалось — "
+                f"{_reason(exc)}. Нажмите «Проверить» ещё раз",
+            )
+        if status is None:
+            return None
+        return commenter_verdict(entity, status, handle)
+
+    async def _record_check(
+        self,
+        db,
+        spec: dict,
+        entity,
+        status: str,
+        detail: str,
+        switch: bool | None = None,
+    ):
         """Записать исход в строку канала.
 
         Разрешённый чат запоминается заодно: иначе «всё встало» остаётся
@@ -1352,6 +1454,12 @@ class Worker:
             row.check_status = status
             row.check_detail = detail[:MAX_CHECK_DETAIL]
             row.checked_at = _utcnow()
+            if switch is not None:
+                # Канал Комментатора включает и выключает проверка (15.6):
+                # неподходящий канал не работает, а не молчит включённым.
+                row.is_active = switch
+                if switch:
+                    row.fail_streak = 0
             if entity is not None and status != CHECK_DUPLICATE:
                 row.chat_id = int(getattr(entity, "id", 0) or 0) or row.chat_id
                 row.chat_title = entity_name(entity) or row.chat_title

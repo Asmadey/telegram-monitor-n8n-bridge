@@ -13,6 +13,7 @@ Telegram считает `@forproducts`, `t.me/forproducts` и
 """
 
 import re
+from dataclasses import dataclass
 
 _SCHEME = re.compile(r"^https?://", re.IGNORECASE)
 _HOST = re.compile(r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/", re.IGNORECASE)
@@ -126,3 +127,94 @@ def entity_name(entity) -> str:
         return name
     username = getattr(entity, "username", None)
     return f"@{username}" if username else ""
+
+
+# --------------------------------------------------------------------------
+# Проверка канала Комментатора (задача 15.6)
+# --------------------------------------------------------------------------
+
+# Исходы, которых у «Сводки» нет: ей хватает читать историю, а Комментатору
+# нужно ПИСАТЬ под постом. Каждый — отдельное действие человека, поэтому
+# отдельный код, а не общий «не годится».
+CHECK_NOT_CHANNEL = "not_channel"
+CHECK_NO_DISCUSSION = "no_discussion"
+CHECK_NOT_SUBSCRIBED = "not_subscribed"
+CHECK_NOT_IN_GROUP = "not_in_group"
+CHECK_CANT_WRITE = "cant_write"
+
+
+@dataclass(frozen=True)
+class DiscussionStatus:
+    """Факты об обсуждении канала — как их видит аккаунт, без выводов.
+
+    Выводы (годится ли и что сказать человеку) — в `commenter_verdict`:
+    так решение проверяется без Telegram, а шлюз отвечает только за то,
+    какие поля Telethon что значат.
+    """
+
+    # id группы обсуждения; 0/None — комментарии у канала выключены
+    linked_chat_id: int | None
+    # аккаунт подписан на канал: без этого push о новых постах не приходят
+    subscribed: bool
+    group_title: str | None = None
+    # аккаунт состоит в группе обсуждения
+    in_group: bool = False
+    # группа пускает писать только участников
+    join_to_send: bool = False
+    # запрет писать: личный (`banned_rights`) или общий для группы
+    write_banned: bool = False
+
+
+def commenter_verdict(
+    entity, status: DiscussionStatus | None, account: str
+) -> tuple[str, str]:
+    """Годится ли канал Комментатору и что сделать человеку, если нет.
+
+    Причины собираются ВСЕ, а не первая: иначе человек чинит одну,
+    перепроверяет и узнаёт о следующей — по кругу. Код исхода — по первой.
+    `status=None` — по адресу не канал, обсуждение не спрашивалось.
+    """
+    kind = describe_entity(entity)
+    name = entity_name(entity) or "канал"
+    if status is None:
+        return (
+            CHECK_NOT_CHANNEL,
+            f"По адресу {kind} «{name}», а не канал: комментарии пишутся "
+            "под постами канала",
+        )
+
+    problems: list[tuple[str, str]] = []
+    if not status.linked_chat_id:
+        problems.append(
+            (
+                CHECK_NO_DISCUSSION,
+                "У канала выключены комментарии: нет группы обсуждения",
+            )
+        )
+    if not status.subscribed:
+        problems.append(
+            (
+                CHECK_NOT_SUBSCRIBED,
+                f"Подпишитесь на канал с аккаунта {account}: без подписки "
+                "новые посты не приходят",
+            )
+        )
+    if status.linked_chat_id:
+        group = f" «{status.group_title}»" if status.group_title else ""
+        if status.write_banned:
+            problems.append(
+                (CHECK_CANT_WRITE, f"В группе обсуждения{group} вам запрещено писать")
+            )
+        elif status.join_to_send and not status.in_group:
+            problems.append(
+                (
+                    CHECK_NOT_IN_GROUP,
+                    f"Вступите в группу обсуждения{group}: писать в ней могут "
+                    "только участники",
+                )
+            )
+    if problems:
+        detail = "; ".join(text for _, text in problems)
+        return problems[0][0], f"{kind} «{name}»: {detail}"
+    group = f" «{status.group_title}»" if status.group_title else ""
+    return CHECK_OK, f"{kind} «{name}» — комментарии открыты, обсуждение{group}"

@@ -146,6 +146,13 @@ const CHECK_TONES = {
   not_found: { cls: 'check-dot-bad', mark: '×', fallback: 'адрес не открылся' },
   no_access: { cls: 'check-dot-bad', mark: '×', fallback: 'история не читается' },
   error: { cls: 'check-dot-bad', mark: '×', fallback: 'проверка не удалась' },
+  // Комментатор (15.6): канал с такой отметкой выключен, пока человек не
+  // исправит причину и не перепроверит. Что именно сделать — в check_detail.
+  not_channel: { cls: 'check-dot-bad', mark: '×', fallback: 'по адресу не канал' },
+  no_discussion: { cls: 'check-dot-bad', mark: '×', fallback: 'у канала выключены комментарии' },
+  not_subscribed: { cls: 'check-dot-bad', mark: '×', fallback: 'аккаунт не подписан на канал' },
+  not_in_group: { cls: 'check-dot-bad', mark: '×', fallback: 'нужно вступить в группу обсуждения' },
+  cant_write: { cls: 'check-dot-bad', mark: '×', fallback: 'в группе обсуждения запрещено писать' },
 };
 
 export function checkBadge(channel) {

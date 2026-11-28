@@ -12,9 +12,12 @@
 
 import logging
 
+from telethon.tl import functions, types
+
 from app.db import TenantRepo
 from app.models import TelegramAccount
 from app.security.crypto import decrypt
+from app.services.channels import DiscussionStatus
 from app.services.messages import fetch_channel_messages
 from app.services.tg_credentials import require_credentials
 
@@ -67,6 +70,73 @@ class TelegramGateway:
     async def fetch(self, client, entity, *, limit: int, offset_hours: int | None):
         return await fetch_channel_messages(
             client, entity, limit=limit, offset_hours=offset_hours
+        )
+
+    async def discussion_status(self, client, channel) -> DiscussionStatus:
+        """Что аккаунт может под постами канала: факты для проверки 15.6.
+
+        ОДИН запрос `channels.getFullChannel`: в `full_chat.linked_chat_id` —
+        группа обсуждения (0/None — комментарии выключены), а в `chats`
+        ответа лежат и сам канал, и эта группа — свежими, от сервера, со
+        всеми флагами членства и прав.
+
+        Подписка — флаг `left` у канала ИЗ ЭТОГО ЖЕ ответа, а не
+        `GetParticipantRequest` себя: тот стоит второго запроса (лишний шаг к
+        FloodWait на каждом канале) и отвечает о неподписке исключением
+        `UserNotParticipantError`, неотличимым по пути от прочих отказов.
+        Сущность, разрешённая раньше, тоже несёт `left`, но могла прийти из
+        кэша — поэтому она только запасной ход.
+
+        Право писать — у группы: `ChannelForbidden` (аккаунт забанен), личный
+        запрет `banned_rights` или общий `default_banned_rights` на
+        `send_messages`/`send_plain`. Создатель и админ общий запрет обходят.
+        `join_to_send` — группа пускает писать только участников.
+
+        Тайм-аут и FloodWait — у вызывающего (воркер), как у соседних методов.
+        """
+        result = await client(functions.channels.GetFullChannelRequest(channel))
+        linked = getattr(result.full_chat, "linked_chat_id", None) or None
+        chats = {getattr(chat, "id", None): chat for chat in result.chats or []}
+        own = chats.get(getattr(channel, "id", None), channel)
+        subscribed = not getattr(own, "left", False)
+        if linked is None:
+            return DiscussionStatus(linked_chat_id=None, subscribed=subscribed)
+
+        group = chats.get(linked)
+        if group is None:
+            raise LookupError("группа обсуждения не пришла в ответе Telegram")
+        title = getattr(group, "title", None)
+        if isinstance(group, types.ChannelForbidden):
+            return DiscussionStatus(
+                linked_chat_id=linked,
+                subscribed=subscribed,
+                group_title=title,
+                write_banned=True,
+            )
+
+        def _forbids(rights) -> bool:
+            return bool(
+                rights is not None
+                and (
+                    getattr(rights, "view_messages", False)
+                    or getattr(rights, "send_messages", False)
+                    or getattr(rights, "send_plain", False)
+                )
+            )
+
+        privileged = bool(
+            getattr(group, "creator", False) or getattr(group, "admin_rights", None)
+        )
+        banned = _forbids(getattr(group, "banned_rights", None)) or (
+            not privileged and _forbids(getattr(group, "default_banned_rights", None))
+        )
+        return DiscussionStatus(
+            linked_chat_id=linked,
+            subscribed=subscribed,
+            group_title=title,
+            in_group=not getattr(group, "left", False),
+            join_to_send=bool(getattr(group, "join_to_send", False)),
+            write_banned=banned,
         )
 
     # --- Запись от аккаунта (15.4). Заслоны — в app/services/outbound.py:

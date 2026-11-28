@@ -23,8 +23,9 @@ from sqlalchemy import delete, func, select
 from app.db import TenantRepo, deleted_count
 from app.deps import get_tenant_repo, require_user
 from app.models import Job, Monitor, MonitorChannel, SentMessage
-from app.services.channels import normalize_channel_target
-from app.services.jobs import STATUS_DONE, STATUS_FAILED
+from app.services.channels import CHECK_OK, normalize_channel_target
+from app.services.content_guard import forbidden_content
+from app.services.jobs import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING
 from app.services.journal import add_log
 from app.services.stopwords import MAX_STOP_WORDS, parse_stop_words
 
@@ -49,6 +50,9 @@ ASSEMBLY_MODES = ("prompt", "template")
 # Тип действия (15.1). Комментатор работает от push-обновлений (15.7), поэтому
 # расписание и ручной прогон сводки к нему не относятся.
 KIND_DIGEST = "digest"
+KIND_COMMENTER = "commenter"
+# Заготовка уходит в Telegram сообщением: длиннее его потолка не отправить.
+MAX_PLACEHOLDER_CHARS = 4096
 
 
 class SourceCreate(BaseModel):
@@ -83,6 +87,10 @@ class ChannelCreate(BaseModel):
     extract_prompt: str = ""
     # Ноль — без потолка (13.5).
     token_limit: int = Field(default=0, ge=0, le=MAX_CHANNEL_TOKEN_LIMIT)
+    # Способ публикации Комментатора (15.5/15.6). None — «не прислано»: у
+    # Сводки присланное поле отвергается, а не молча теряется.
+    publish_way: Literal["ready", "placeholder"] | None = None
+    placeholder_text: str | None = Field(default=None, max_length=MAX_PLACEHOLDER_CHARS)
 
 
 class ChannelUpdate(BaseModel):
@@ -92,6 +100,45 @@ class ChannelUpdate(BaseModel):
     is_active: bool | None = None
     position: int | None = Field(default=None, ge=0, le=MAX_CHANNELS)
     token_limit: int | None = Field(default=None, ge=0, le=MAX_CHANNEL_TOKEN_LIMIT)
+    publish_way: Literal["ready", "placeholder"] | None = None
+    placeholder_text: str | None = Field(default=None, max_length=MAX_PLACEHOLDER_CHARS)
+
+
+def _check_publish(
+    source: Monitor, way: str | None, text: str | None, current: tuple[str, str]
+) -> tuple[str, str] | None:
+    """Способ публикации канала после правки, или None — полей не прислали.
+
+    Сводке поля Комментатора не нужны, и присланное поле — 400, а не молчание:
+    проигнорированное поле клиент принял бы за сохранённое. У Комментатора
+    заготовка без текста не сохраняется (публиковать нечего), а текст проходит
+    тот же заслон, что и комментарий: за ссылки, `@` и телефоны Telegram и
+    модераторы групп банят аккаунт как спамера.
+    """
+    if way is None and text is None:
+        return None
+    if source.action_kind != KIND_COMMENTER:
+        raise HTTPException(
+            status_code=400,
+            detail="Способ публикации и заготовка есть только у Комментатора",
+        )
+    way = way if way is not None else current[0]
+    text = (text if text is not None else current[1]).strip()
+    if way == "placeholder":
+        if not text:
+            raise HTTPException(
+                status_code=400,
+                detail="Для способа «заготовка» нужен текст заготовки: без него "
+                "публиковать нечего",
+            )
+        reason = forbidden_content(text)
+        if reason:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Заготовку нельзя публиковать: {reason}. Ссылки, "
+                "@-упоминания и телефоны — повод забанить аккаунт как спамера",
+            )
+    return way, text
 
 
 def _check_prompt(text: str | None, what: str) -> str:
@@ -137,6 +184,8 @@ def _channel_card(channel: MonitorChannel, sent_count: int = 0) -> dict[str, Any
         "check_status": channel.check_status,
         "check_detail": channel.check_detail,
         "checked_at": channel.checked_at,
+        "publish_way": channel.publish_way,
+        "placeholder_text": channel.placeholder_text,
     }
 
 
@@ -339,6 +388,11 @@ async def add_channel(
             detail="Этот канал уже есть в источнике: он опрашивался бы дважды",
         )
 
+    publish = _check_publish(
+        source, req.publish_way, req.placeholder_text, ("ready", "")
+    )
+    commenter = source.action_kind == KIND_COMMENTER
+
     channel = MonitorChannel(
         monitor_id=source.id,
         user_id=repo.user_id,
@@ -351,9 +405,20 @@ async def add_channel(
         extract_prompt=prompt,
         token_limit=req.token_limit,
         position=len(existing),
+        # Канал Комментатора включает только проверка (15.6): web в Telegram
+        # не ходит и годность канала проверить не может, а неподходящий
+        # включённый канал молчал бы без причины.
+        is_active=not commenter,
     )
+    if publish is not None:
+        channel.publish_way, channel.placeholder_text = publish
     repo.db.add(channel)
-    await repo.db.commit()
+    if commenter:
+        # Задача и канал — одной транзакцией: канал без поставленной
+        # проверки остался бы выключенным без всякой причины.
+        await _queue_check(repo, source)
+    else:
+        await repo.db.commit()
     await repo.db.refresh(channel)
     await add_log(
         repo.db,
@@ -392,6 +457,24 @@ async def update_channel(
         channel.extract_prompt = _check_prompt(req.extract_prompt, "Промпт извлечения")
     if req.token_limit is not None:
         channel.token_limit = req.token_limit
+    publish = _check_publish(
+        source,
+        req.publish_way,
+        req.placeholder_text,
+        (channel.publish_way, channel.placeholder_text),
+    )
+    if publish is not None:
+        channel.publish_way, channel.placeholder_text = publish
+    if req.is_active and source.action_kind == KIND_COMMENTER:
+        if channel.check_status != CHECK_OK:
+            # Включить в обход проверки значит получить канал, который молчит
+            # без причины: группы нет, подписки нет или писать нельзя.
+            reason = channel.check_detail or "канал ещё не проверен"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Канал не прошёл проверку: {reason}. Исправьте и "
+                "нажмите «Проверить»",
+            )
     if req.is_active is not None:
         channel.is_active = req.is_active
         if req.is_active:
@@ -510,16 +593,30 @@ async def check_source(
         # Идемпотентность на сервере: кнопка про чужой сеанс не знает, а
         # каждая проверка — это обход всех каналов в Telegram.
         return {"status": "queued", "job_id": live.id, "public_id": public_id}
+    job = await _queue_check(repo, source)
+    return {"status": "queued", "job_id": job.id, "public_id": public_id}
+
+
+async def _queue_check(repo: TenantRepo, source: Monitor) -> Job:
+    """Поставить проверку источника; ждущая в очереди — переиспользуется.
+
+    Ждущая (`pending`) обойдёт каналы, когда начнётся, — и новый канал
+    тоже. Идущая (`running`) свой список уже сняла, и добавленного после
+    канала не увидит: для него нужна своя задача.
+    """
+    live = await _live_job(repo, source.public_id, kind=KIND_CHECK)
+    if live is not None and live.status != STATUS_RUNNING:
+        await repo.db.commit()
+        return live
 
     from app.services.jobs import enqueue_job
 
-    job = await enqueue_job(
+    return await enqueue_job(
         repo.db,
         user_id=repo.user_id,
         kind=KIND_CHECK,
         payload={"monitor_public_id": source.public_id},
     )
-    return {"status": "queued", "job_id": job.id, "public_id": public_id}
 
 
 @router.post("/api/sources/{public_id}/reset-dedup")
