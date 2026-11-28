@@ -791,6 +791,9 @@ class CommentLog(Base):
     # значения — COMMENT_STATUSES
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     comment_message_id: Mapped[int | None] = mapped_column(Integer)
+    # Комментарий лежит в группе обсуждения, а не в канале (15.4): без её id
+    # `comment_message_id` ничего не адресует, и заготовку не поправить.
+    discussion_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     comment_url: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # от поста до комментария: «успели первыми» — это число, а не ощущение

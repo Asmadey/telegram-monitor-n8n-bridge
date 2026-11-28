@@ -69,6 +69,40 @@ class TelegramGateway:
             client, entity, limit=limit, offset_hours=offset_hours
         )
 
+    # --- Запись от аккаунта (15.4). Заслоны — в app/services/outbound.py:
+    # шлюз только делает вызов, решать, можно ли писать, — не его дело.
+
+    async def send_comment(self, client, channel, post_id: int, text: str):
+        """Комментарий под постом канала.
+
+        `comment_to` Telethon сам находит группу обсуждения канала, и
+        вернувшееся сообщение лежит В ГРУППЕ: его `chat_id` — группа, а не
+        канал. `parse_mode=None`: текст публикуется дословно — разметка
+        Markdown съела бы подчёркивания и звёздочки из текста модели.
+        """
+        return await client.send_message(
+            channel, text, comment_to=post_id, parse_mode=None, link_preview=False
+        )
+
+    async def edit_comment(self, client, chat_id: int, message_id: int, text: str):
+        """Правка своего сообщения в группе обсуждения.
+
+        Голый id группы разрешается только из кэша сущностей, а
+        `StringSession` его не хранит: после перезапуска воркера кэш пуст и
+        Telethon бросает ValueError, не сходив в Telegram. Тогда — прогрев
+        диалогами (аккаунт в группе состоит) и вторая попытка; повтором
+        запроса к Telegram это не является.
+        """
+        try:
+            return await client.edit_message(
+                chat_id, message_id, text, parse_mode=None, link_preview=False
+            )
+        except ValueError:
+            await self.prime(client)
+            return await client.edit_message(
+                chat_id, message_id, text, parse_mode=None, link_preview=False
+            )
+
     async def avatar(self, client, entity) -> bytes | None:
         """Аватарка канала. Отсутствие фото — не ошибка, поэтому None."""
         try:
