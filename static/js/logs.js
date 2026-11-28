@@ -1,12 +1,13 @@
-// logs.js — вкладка «Журнал»: таблица логов, фильтр по статусу,
-// очистка журнала (задача 5.1, разрез index.html).
+// logs.js — вкладка «Журнал»: таблица логов, фильтры по статусу и
+// сценарию, очистка журнала (задача 5.1, разрез index.html; сценарий — 15.12).
 
 import { apiFetch, apiGet } from './api.js';
-import { html, raw, showToast } from './render.js';
+import { html, linkifyDetails, raw, scenarioBadge, showToast } from './render.js';
 
 const tabLogsCount = document.getElementById('tabLogsCount');
 const logsTableBody = document.getElementById('logsTableBody');
 const filterLogStatus = document.getElementById('filterLogStatus');
+const filterLogScenario = document.getElementById('filterLogScenario');
 const refreshLogsBtn = document.getElementById('refreshLogsBtn');
 const loadMoreLogsBtn = document.getElementById('loadMoreLogsBtn');
 const clearLogsBtn = document.getElementById('clearLogsBtn');
@@ -16,6 +17,28 @@ let currentLogs = [];
 const CLEAR_TRACE = 'SYSTEM';
 const LOGS_PAGE_SIZE = 150;
 let totalLogs = 0;
+
+// Человеческие названия событий Комментатора (15.12). Код события остаётся в
+// подсказке ячейки — по нему ищут в журнале процесса. Каждый `COMMENTER_*`
+// из app/ обязан быть здесь: test_181 собирает их из кода.
+const EVENT_LABELS = {
+  COMMENTER_SKIPPED_PRECHECK: 'Пропущен проверкой',
+  COMMENTER_SKIPPED_AUTHOR: 'Пропущен автором',
+  COMMENTER_SKIPPED: 'Пропущен',
+  COMMENTER_PLACEHOLDER_SENT: 'Заготовка опубликована',
+  COMMENTER_SENT: 'Комментарий опубликован',
+  COMMENTER_REPLACED: 'Заготовка заменена',
+  COMMENTER_NOT_REPLACED: 'Заготовка не заменена',
+  COMMENTER_AWAITING: 'Ждёт подтверждения',
+  COMMENTER_REJECTED: 'Отклонён',
+  COMMENTER_SEND_ERROR: 'Ошибка отправки',
+  COMMENTER_ERROR: 'Ошибка Комментатора',
+  COMMENTER_PAUSED: 'Аккаунт на паузе',
+  COMMENTER_REPLY_SENT: 'Ответ опубликован',
+  COMMENTER_REPLY_SKIPPED: 'Ответ пропущен',
+  COMMENTER_REPLY_AWAITING: 'Ответ ждёт подтверждения',
+  COMMENTER_REPLY_ERROR: 'Ошибка ответа',
+};
 
 const opsDb = document.getElementById('opsDb');
 const opsWorker = document.getElementById('opsWorker');
@@ -76,12 +99,15 @@ export async function loadOpsStatus() {
 
 export async function loadLogs(append = false) {
   const status = filterLogStatus ? filterLogStatus.value : 'ALL';
+  // «Все» — без параметра: сервер знает только digest/commenter (иное — 422)
+  const kind = filterLogScenario ? filterLogScenario.value : 'ALL';
+  const scenario = kind === 'ALL' ? '' : `&scenario=${encodeURIComponent(kind)}`;
   try {
     // Курсор, а не сдвиг (13.29): удаление крестиком во время дозагрузки
     // сдвигало страницы, и одна запись не показывалась никогда.
     const last = append ? currentLogs[currentLogs.length - 1] : null;
     const cursor = last ? `&before_id=${last.id}` : '';
-    const res = await apiGet(`/api/logs?limit=${LOGS_PAGE_SIZE}${cursor}&status=${encodeURIComponent(status)}`);
+    const res = await apiGet(`/api/logs?limit=${LOGS_PAGE_SIZE}${cursor}&status=${encodeURIComponent(status)}${scenario}`);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     const page = data.logs || [];
@@ -100,7 +126,7 @@ function renderLogs() {
   if (currentLogs.length === 0) {
     logsTableBody.innerHTML = html`
       <tr>
-        <td colspan="6" class="u-ta-center u-p-3xl u-c-mute">
+        <td colspan="7" class="u-ta-center u-p-3xl u-c-mute">
           Записи в журнале логов отсутствуют.
         </td>
       </tr>
@@ -113,8 +139,9 @@ function renderLogs() {
       <td class="u-c-body-mid u-fs-caption u-fvn-tabular-nums u-ws-nowrap">
         ${new Date(log.timestamp).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit'})}
       </td>
+      <td>${raw(scenarioBadge(log.scenario))}</td>
       <td>
-        <span class="meta-tag u-fs-eyebrow-sm" >${log.event_type}</span>
+        <span class="meta-tag u-fs-eyebrow-sm" title="${log.event_type}">${EVENT_LABELS[log.event_type] || log.event_type}</span>
       </td>
       <td>
         <div class="u-fw-500 u-c-ink">${log.chat_title || '—'}</div>
@@ -122,8 +149,8 @@ function renderLogs() {
       <td>
         <span class="status-tag ${log.status}">${log.status}</span>
       </td>
-      <td class="u-fs-caption u-c-body u-wb-break-word">
-        ${log.details || ''}
+      <td class="log-details u-fs-caption u-c-body u-wb-break-word">
+        ${raw(linkifyDetails(log.details, log.links))}
       </td>
       <td class="u-ta-center">
         ${log.event_type === CLEAR_TRACE ? '' : raw(html`<button class="btn btn-secondary btn-icon-sm" type="button" data-action="delete-log" data-log-id="${log.id}" title="Удалить запись">✕</button>`)}
@@ -163,6 +190,7 @@ logsTableBody.addEventListener('click', async (event) => {
 });
 
 filterLogStatus.addEventListener('change', () => loadLogs());
+filterLogScenario.addEventListener('change', () => loadLogs());
 refreshLogsBtn.addEventListener('click', () => loadLogs());
 loadMoreLogsBtn.addEventListener('click', () => loadLogs(true));
 clearLogsBtn.addEventListener('click', async () => {

@@ -1692,6 +1692,11 @@
       color: var(--accent-blue-deep);
     }
 
+    /* Ссылки на пост и комментарий в «Деталях» журнала (15.12) */
+    .log-details a {
+      color: var(--accent-blue-deep);
+    }
+
     .feed-raw-post {
       background: var(--canvas);
       border: 1px solid var(--hairline);
