@@ -543,6 +543,12 @@
               <option value="SKIPPED_DEDUP">Только SKIPPED (Дубли)</option>
               <option value="INFO">Только INFO</option>
             </select>
+            <label class="u-m-0 u-fs-body-sm u-fw-500" for="filterLogScenario">Сценарий:</label>
+            <select id="filterLogScenario" class="u-w-180 u-bg-canvas-soft">
+              <option value="ALL">Все</option>
+              <option value="digest">Сводка</option>
+              <option value="commenter">Комментатор</option>
+            </select>
           </div>
           <div class="u-d-flex u-gap-sm u-items-center">
             <button id="openCleanupModalBtn" class="btn btn-secondary btn-sm" type="button" title="Настроить автоматическую очистку старых записей">
@@ -559,6 +565,7 @@
             <thead>
               <tr>
                 <th class="u-w-140">Время</th>
+                <th class="u-w-130">Сценарий</th>
                 <th class="u-w-130">Событие</th>
                 <th class="u-w-170">Канал</th>
                 <th class="u-w-120">Статус</th>
@@ -568,7 +575,7 @@
             </thead>
             <tbody id="logsTableBody">
               <tr>
-                <td colspan="6" class="u-ta-center u-p-3xl u-c-mute">
+                <td colspan="7" class="u-ta-center u-p-3xl u-c-mute">
                   Загрузка журнала...
                 </td>
               </tr>

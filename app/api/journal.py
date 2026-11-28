@@ -14,6 +14,7 @@
 
 import json
 import logging
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -21,7 +22,7 @@ from sqlalchemy import func
 
 from app.db import TenantRepo
 from app.deps import get_tenant_repo, require_user
-from app.models import LogEntry, SentMessage
+from app.models import ACTION_KINDS, LogEntry, SentMessage
 from app.services.journal import add_log
 
 router = APIRouter(dependencies=[Depends(require_user)])
@@ -33,6 +34,33 @@ ANY_STATUS = "ALL"
 CLEAR_TRACE = "SYSTEM"
 # Верхняя граница BIGINT: номер больше записи не называет
 MAX_ID = 2**63 - 1
+
+
+# Ссылка в деталях журнала (15.12): только https://t.me/<канал или c/<id>>/<пост>
+# и, у комментария, `?comment=<id>`. Шаблон строгий намеренно: детали — свободный
+# текст (в него попадают и ответы Telegram, и текст ошибок), и ссылкой в
+# интерфейсе становится лишь то, что совпало с этим шаблоном целиком. Ни
+# кавычка, ни пробел, ни чужая схема в набор символов не входят.
+_T_ME_LINK = re.compile(
+    r"https://t\.me/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*(?:\?comment=\d+)?"
+)
+
+
+def log_links(details: str | None) -> list[dict[str, str]]:
+    """Ссылки на пост и комментарий из деталей записи — по порядку, без повторов.
+
+    Достаёт их сервер, а не интерфейс: шаблон один, проверен тестом на Python,
+    а интерфейс получает готовые строки и не разбирает свободный текст сам.
+    """
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for url in _T_ME_LINK.findall(details or ""):
+        if url in seen:
+            continue
+        seen.add(url)
+        kind = "comment" if "?comment=" in url else "post"
+        links.append({"kind": kind, "url": url})
+    return links
 
 
 def _reactions(raw: str | None) -> list[dict]:
@@ -72,6 +100,8 @@ def _log(entry: LogEntry) -> dict[str, Any]:
         "messages_count": entry.messages_count,
         "status": entry.status,
         "details": entry.details,
+        "scenario": entry.scenario,
+        "links": log_links(entry.details),
     }
 
 
@@ -103,11 +133,18 @@ async def list_logs(
     # удаления крестиком во время дозагрузки — страница съезжает, и одна
     # запись не показывается никогда; курсор от удалений не зависит.
     before_id: int | None = Query(None, ge=1),
+    # Фильтр «Сценарий» (15.12). Нет параметра — все сценарии; неизвестный —
+    # 422: опечатка в фильтре не должна выглядеть как «событий нет».
+    scenario: str | None = Query(None),
     repo: TenantRepo = Depends(get_tenant_repo),
 ) -> dict:
+    if scenario is not None and scenario not in ACTION_KINDS:
+        raise HTTPException(status_code=422, detail="Неизвестный сценарий")
     stmt = repo.query(LogEntry)
     if status and status != ANY_STATUS:
         stmt = stmt.where(LogEntry.status == status)
+    if scenario is not None:
+        stmt = stmt.where(LogEntry.scenario == scenario)
     total = await repo.db.scalar(
         stmt.with_only_columns(func.count(), maintain_column_froms=True)
     )

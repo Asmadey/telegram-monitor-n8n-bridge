@@ -57,6 +57,10 @@ ESCAPING_CALLS = (
     "escapeHtml(",
     "formatTelegramText(",
     "highlightText(",
+    # 15.12: детали журнала со ссылками. Весь текст уходит через html`,
+    # ссылкой становится только строка из серверного `links` со схемой https;
+    # исполнением в node это держит test_181 (javascript:, кавычки, <script>).
+    "linkifyDetails(",
     "encodeURIComponent(",
     "Number(",
 )

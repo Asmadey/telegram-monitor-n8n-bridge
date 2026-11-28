@@ -247,6 +247,44 @@ export function channelRowMarkup(channel) {
   `;
 }
 
+// Бейдж сценария (15.1, 15.12): «Сводка» / «Комментатор» — одна таблица для
+// карточки источника и вкладки «Логи». Классы ЦЕЛИКОМ, как у `checkBadge`:
+// склейку `kind-badge-${kind}` свип стилей (test_138) не видит.
+export const KIND_BADGE = {
+  digest: { label: 'Сводка', cls: 'kind-badge kind-badge-digest' },
+  commenter: { label: 'Комментатор', cls: 'kind-badge kind-badge-commenter' },
+};
+
+export function scenarioBadge(kind) {
+  const badge = KIND_BADGE[kind || 'digest'] || { label: kind, cls: 'kind-badge' };
+  return html`<span class="${badge.cls}">${badge.label}</span>`;
+}
+
+// Детали записи журнала со ссылками (15.12). Ссылки достаёт СЕРВЕР строгим
+// шаблоном `https://t.me/...` (`log_links`, app/api/journal.py) и отдаёт полем
+// `links`; здесь в ссылку превращаются только эти строки, и лишь со схемой
+// https — второй рубеж на случай ошибки сервера. Остальной текст деталей —
+// экранированный текст: `javascript:` в нём ссылкой не станет никогда.
+const LINK_TITLES = { post: 'Открыть пост', comment: 'Открыть комментарий' };
+
+export function linkifyDetails(details, links) {
+  let parts = [String(details || '')];
+  // Длинные первыми: ссылка на пост — начало ссылки на комментарий к нему,
+  // и в обратном порядке хвост `?comment=…` остался бы текстом.
+  const ordered = [...(links || [])].sort(
+    (a, b) => String((b || {}).url || '').length - String((a || {}).url || '').length);
+  for (const link of ordered) {
+    const url = String((link || {}).url || '');
+    if (!/^https:\/\/[^\s"'<>]+$/.test(url)) continue;
+    parts = parts.flatMap(part => typeof part !== 'string'
+      ? [part]
+      : part.split(url).flatMap((text, i) => (i ? [{ url, kind: link.kind }, text] : [text])));
+  }
+  return parts.map(part => (typeof part === 'string'
+    ? html`${part}`
+    : html`<a href="${part.url}" target="_blank" rel="noopener noreferrer" title="${LINK_TITLES[part.kind] || 'Открыть'}">${part.url}</a>`)).join('');
+}
+
 export function openModalAnimated(modalEl) {
   if (!modalEl) return;
   modalEl.classList.add('active');
