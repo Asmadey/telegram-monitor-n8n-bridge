@@ -72,6 +72,15 @@ class TelegramGateway:
             client, entity, limit=limit, offset_hours=offset_hours
         )
 
+    async def recent_posts(self, client, entity, *, limit: int) -> list:
+        """Последние посты канала СЫРЫМИ сообщениями Telethon (догон 15.7).
+
+        Не `fetch`: тот отдаёт словари для разбора и теряет `fwd_from` и
+        `post`, а догон фильтрует теми же правилами, что и push-обработчик, —
+        по полям настоящего сообщения.
+        """
+        return list(await client.get_messages(entity, limit=limit))
+
     async def discussion_status(self, client, channel) -> DiscussionStatus:
         """Что аккаунт может под постами канала: факты для проверки 15.6.
 
