@@ -46,9 +46,14 @@ KIND_CHECK = "check_source"
 # бы причину в промпте.
 ASSEMBLY_MODES = ("prompt", "template")
 
+# Тип действия (15.1). Комментатор работает от push-обновлений (15.7), поэтому
+# расписание и ручной прогон сводки к нему не относятся.
+KIND_DIGEST = "digest"
+
 
 class SourceCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
+    action_kind: Literal["digest", "commenter"] = "digest"
     interval_minutes: int = Field(default=60, ge=5, le=10080)
     answer_prompt: str = ""
     assembly_mode: Literal["prompt", "template"] = "prompt"
@@ -60,6 +65,9 @@ class SourceCreate(BaseModel):
 
 class SourceUpdate(BaseModel):
     title: str | None = None
+    # Принимается только чтобы отвергнуть: молча проигнорированное поле клиент
+    # принял бы за успех (15.1).
+    action_kind: str | None = None
     interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     answer_prompt: str | None = None
     assembly_mode: Literal["prompt", "template"] | None = None
@@ -138,6 +146,7 @@ def _source_card(
     return {
         "public_id": source.public_id,
         "title": source.title,
+        "action_kind": source.action_kind,
         "interval_minutes": source.interval_minutes,
         "answer_prompt": source.answer_prompt,
         "assembly_mode": source.assembly_mode,
@@ -214,6 +223,7 @@ async def create_source(
         public_id=uuid.uuid4().hex[:8],
         user_id=repo.user_id,
         title=req.title.strip(),
+        action_kind=req.action_kind,
         interval_minutes=req.interval_minutes,
         answer_prompt=_check_prompt(req.answer_prompt, "Промпт оформления"),
         assembly_mode=req.assembly_mode,
@@ -240,6 +250,11 @@ async def update_source(
     public_id: str, req: SourceUpdate, repo: TenantRepo = Depends(get_tenant_repo)
 ) -> dict:
     source = await _get_or_404(repo, public_id)
+    if req.action_kind is not None and req.action_kind != source.action_kind:
+        raise HTTPException(
+            status_code=400,
+            detail="Тип источника не меняется после создания: создайте новый источник",
+        )
     if req.title is not None:
         source.title = req.title.strip()
     if req.interval_minutes is not None:
@@ -457,6 +472,11 @@ async def run_source(
     public_id: str, repo: TenantRepo = Depends(get_tenant_repo)
 ) -> dict:
     source = await _get_or_404(repo, public_id)
+    if source.action_kind != KIND_DIGEST:
+        raise HTTPException(
+            status_code=400,
+            detail="Комментатор работает от новых постов, ручного прогона у него нет",
+        )
     live = await _live_job(repo, source.public_id)
     if live is not None:
         # Идемпотентность на сервере: кнопка про чужой сеанс не знает, а два

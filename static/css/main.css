@@ -690,6 +690,32 @@
       margin-left: var(--space-xxs);
     }
 
+    /* Тип действия источника (15.1): бейдж над названием, у типа свой цвет. */
+    .kind-badge {
+      display: inline-flex;
+      align-self: flex-start;
+      align-items: center;
+      font-size: var(--text-eyebrow-sm);
+      font-weight: 500;
+      line-height: 1.35;
+      padding: var(--space-xxs) var(--space-sm);
+      margin-bottom: var(--space-xs);
+      border-radius: var(--rounded-sm);
+      border: 1px solid var(--hairline);
+    }
+
+    .kind-badge-digest {
+      background: color-mix(in srgb, var(--accent-blue) 8%, transparent);
+      color: var(--text-info);
+      border-color: color-mix(in srgb, var(--accent-blue) 22%, transparent);
+    }
+
+    .kind-badge-commenter {
+      background: color-mix(in srgb, var(--accent-purple) 8%, transparent);
+      color: var(--accent-purple);
+      border-color: color-mix(in srgb, var(--accent-purple) 22%, transparent);
+    }
+
     .meta-timeline-row {
       display: flex;
       align-items: center;
