@@ -65,9 +65,9 @@ mypy app/                               # типы
 удалён задачей 7.4. Всё, что ниже, проверено в дереве, а не по памяти:
 
 - `app/` — бэкенд: `config` (единственная точка чтения ENV, `.env` никогда не
-  пишется), `db`, `deps`, `models` (**18 таблиц**, `user_id` NOT NULL + FK +
+  пишется), `db`, `deps`, `models` (**20 таблиц**, `user_id` NOT NULL + FK +
   индекс), `security`, `api` (роутеры), `services`, `worker`. Postgres, схема —
-  только Alembic (22 ревизии, head `0022`; актуальный head —
+  только Alembic (23 ревизии, head `0023`; актуальный head —
   `ls alembic/versions/ | tail -1`).
 - `static/` — SPA без сборки: `index.html` — ~860 строк разметки, логика в
   **13 модулях** `static/js/` (~3500 строк). Инлайновых обработчиков нет: их

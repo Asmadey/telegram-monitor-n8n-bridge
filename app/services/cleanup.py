@@ -21,7 +21,7 @@ from sqlalchemy import delete, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import TenantRepo, deleted_count
-from app.models import FeedItem, Job, LogEntry, SentMessage
+from app.models import CommentLog, FeedItem, Job, LogEntry, SentMessage
 
 
 def _utcnow() -> datetime.datetime:
@@ -64,6 +64,33 @@ async def purge_older_than(
         .values(text=None, sender=None, reactions_json="[]", post_url=None)
     )
     removed["messages"] = deleted_count(result)
+    # Журнал Комментатора — по образцу `sent_messages`: строка остаётся, потому
+    # что она и есть ключ «под этим постом уже писали» (частичный уникальный
+    # индекс). Удалить её — разрешить второй комментарий. Стареет текст.
+    # Ждущий одобрения не трогается: его ещё читает человек.
+    result = await db.execute(
+        update(CommentLog)
+        .where(
+            CommentLog.id.in_(repo.query(CommentLog).with_only_columns(CommentLog.id)),
+            CommentLog.created_at < cutoff,
+            CommentLog.status != "awaiting",
+            or_(
+                CommentLog.post_summary.is_not(None),
+                CommentLog.comment_text.is_not(None),
+                CommentLog.placeholder_text.is_not(None),
+                CommentLog.skip_reason.is_not(None),
+                CommentLog.error.is_not(None),
+            ),
+        )
+        .values(
+            post_summary=None,
+            comment_text=None,
+            placeholder_text=None,
+            skip_reason=None,
+            error=None,
+        )
+    )
+    removed["comments"] = deleted_count(result)
     await db.execute(
         delete(Job).where(
             Job.id.in_(repo.query(Job).with_only_columns(Job.id)),

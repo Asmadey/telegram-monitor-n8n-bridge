@@ -18,6 +18,9 @@ TENANT_TABLES = [
     "integrations",
     "telegram_accounts",
     "jobs",
+    # Комментатор (15.5)
+    "commenter_settings",
+    "comment_log",
 ]
 
 # users — сам пользователь; sessions и tg_auth_attempts ссылаются на user_id

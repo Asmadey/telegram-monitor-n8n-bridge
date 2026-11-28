@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Index,
@@ -39,6 +41,33 @@ def _now() -> datetime:
 # Без этого вставка юзера падает «NOT NULL constraint failed: users.id»
 # (поймано красным тестом test_21_sessions.py).
 BigIntPK = BigInteger().with_variant(Integer, "sqlite")
+
+# --- Перечни значений строковых колонок (Фаза 15) -------------------------
+# Константами, а не строками по месту: опечатка в «approve» жила бы до первого
+# прогона, а здесь её ловит любой импорт.
+# Тип действия источника (15.1) — он же сценарий записи журнала (`logs`).
+ACTION_KINDS = ("digest", "commenter")
+# Режим Комментатора: `approve` — комментарий ждёт одобрения человека,
+# `auto` — уходит сам.
+COMMENTER_MODES = ("approve", "auto")
+# Способ публикации у канала: `ready` — сразу готовый текст; `placeholder` —
+# сначала заготовка (чтобы успеть первым), затем замена на готовый текст.
+PUBLISH_WAYS = ("ready", "placeholder")
+# Запись журнала: комментарий под постом или ответ на ответ под ним.
+COMMENT_KINDS = ("comment", "reply")
+COMMENT_STATUSES = (
+    "skipped",
+    "awaiting",
+    "sent",
+    "replaced",
+    "not_replaced",
+    "rejected",
+    "error",
+)
+# Категории постов, под которыми не пишем, — по строке на категорию.
+DEFAULT_SKIP_CATEGORIES = (
+    "Реклама\nРозыгрыш\nПродажа курса или услуги\nРепост чужого канала"
+)
 
 
 class Base(DeclarativeBase):
@@ -284,6 +313,16 @@ class MonitorChannel(Base):
     # прочитает. Смысл проверки в том, чтобы не отсылать человека в журнал.
     check_detail: Mapped[str | None] = mapped_column(String(512))
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Способ публикации Комментатора (15.5), значения — PUBLISH_WAYS. Серверные
+    # умолчания обязательны: миграция идёт до старта нового кода, и старый
+    # процесс, создающий канал без этих колонок, иначе упал бы на NOT NULL.
+    publish_way: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ready", server_default="ready"
+    )
+    # текст заготовки для способа `placeholder`; у `ready` — пустая строка
+    placeholder_text: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
 
     # Дважды один канал в одном источнике — двойной опрос и двойной счёт.
     # Ключей два: chat_id известен не всегда (канал мог ни разу не
@@ -393,6 +432,11 @@ class LogEntry(Base):
     messages_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     details: Mapped[str | None] = mapped_column(Text)
+    # Сценарий записи (15.5), значения — ACTION_KINDS: фильтр «Сценарий» на
+    # вкладке «Логи». Всё, что писалось до Комментатора, — сводка.
+    scenario: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="digest", server_default="digest"
+    )
 
 
 class Integration(Base):
@@ -601,3 +645,164 @@ class LegacyImportRow(Base):
     source_id: Mapped[str] = mapped_column(String(255), nullable=False)
     payload_encrypted: Mapped[str | None] = mapped_column(Text)
     __table_args__ = (UniqueConstraint("user_id", "source_table", "source_id"),)
+
+
+class CommenterSettings(Base):
+    """Настройки Комментатора — 1:1 с источником типа `commenter` (15.5).
+
+    Отдельная таблица, а не колонки в `monitors`: у «Сводки» этих полей нет,
+    и полтора десятка пустых колонок у каждой сводки — та же путаница
+    конвейеров, от которой уберегает `action_kind`.
+
+    Стоп-слов здесь нет намеренно: они берутся из `monitors.stop_words`, иначе
+    у одного источника два списка и неясно, какой действует.
+    """
+
+    __tablename__ = "commenter_settings"
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id"), nullable=False, index=True
+    )
+    # настройки без источника не значат ничего и уезжают вместе с ним
+    monitor_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approve", server_default="approve"
+    )
+    precheck_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    skip_categories: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default=DEFAULT_SKIP_CATEGORIES,
+        server_default=DEFAULT_SKIP_CATEGORIES,
+    )
+    # NULL — модель кабинета (integrations.openrouter_model)
+    writer_model: Mapped[str | None] = mapped_column(String(255))
+    writer_prompt: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
+    daily_limit: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=20, server_default="20"
+    )
+    delay_min_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default="2"
+    )
+    delay_max_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8, server_default="8"
+    )
+    replies_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    replies_prompt: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
+    # пауза (лимит Telegram, бан в группе): до какого момента не писать и почему
+    paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pause_reason: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now, onupdate=_now
+    )
+
+    # Ограничения держит база: настройки пишут и кабинет, и n8n, и проверка
+    # в одном обработчике не защищает от второго.
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('approve', 'auto')", name="ck_commenter_settings_mode"
+        ),
+        CheckConstraint("daily_limit >= 1", name="ck_commenter_settings_daily_limit"),
+        CheckConstraint(
+            "delay_min_seconds >= 0 AND delay_min_seconds <= delay_max_seconds",
+            name="ck_commenter_settings_delay",
+        ),
+    )
+
+
+class CommentLog(Base):
+    """Журнал Комментатора (15.5): что написано, под каким постом, чем кончилось.
+
+    Журнал — история и переживает и источник, и канал: ссылки обнуляются,
+    строка остаётся (как у `sent_messages` и ленты). Ответ (`reply`)
+    ссылается на родительскую запись того же журнала.
+    """
+
+    __tablename__ = "comment_log"
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id"), nullable=False, index=True
+    )
+    monitor_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("monitors.id", ondelete="SET NULL"), index=True
+    )
+    channel_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("monitor_channels.id", ondelete="SET NULL")
+    )
+    parent_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("comment_log.id", ondelete="SET NULL")
+    )
+    # значения — COMMENT_KINDS
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="comment", server_default="comment"
+    )
+    # NOT NULL: оба входят в ключ «один комментарий на пост», а NULL в
+    # уникальном индексе ничему не равен — ключ перестал бы держать
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_title: Mapped[str | None] = mapped_column(String(512))
+    channel_url: Mapped[str | None] = mapped_column(Text)
+    post_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    post_url: Mapped[str | None] = mapped_column(Text)
+    post_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    post_summary: Mapped[str | None] = mapped_column(Text)
+    precheck_verdict: Mapped[str | None] = mapped_column(String(64))
+    precheck_probability: Mapped[float | None] = mapped_column(Float)
+    skip_reason: Mapped[str | None] = mapped_column(Text)
+    placeholder_text: Mapped[str | None] = mapped_column(Text)
+    comment_text: Mapped[str | None] = mapped_column(Text)
+    # режим, в котором прошло решение (COMMENTER_MODES): настройку меняют, а
+    # запись обязана помнить, писал ли сервис сам
+    mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approve", server_default="approve"
+    )
+    # значения — COMMENT_STATUSES
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    comment_message_id: Mapped[int | None] = mapped_column(Integer)
+    comment_url: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # от поста до комментария: «успели первыми» — это число, а не ощущение
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    provider: Mapped[str | None] = mapped_column(String(16))
+    model: Mapped[str | None] = mapped_column(String(255))
+    tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now
+    )
+
+    # «Один комментарий на пост» держит БАЗА: Telegram при переподключении
+    # отдаёт пропущенные апдейты повторно, и проверка в коде между SELECT и
+    # INSERT пропускает второй комментарий — а за него банят аккаунт. Индекс
+    # частичный: ответов под тем же постом может быть сколько угодно.
+    __table_args__ = (
+        Index(
+            "uq_comment_log_one_comment_per_post",
+            "monitor_id",
+            "chat_id",
+            "post_id",
+            unique=True,
+            postgresql_where=sa_text("kind = 'comment'"),
+            sqlite_where=sa_text("kind = 'comment'"),
+        ),
+        Index("ix_comment_log_user_created", "user_id", "created_at"),
+    )

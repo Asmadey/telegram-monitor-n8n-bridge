@@ -19,6 +19,8 @@ from sqlalchemy import delete
 
 from app.db import TenantRepo
 from app.models import (
+    CommenterSettings,
+    CommentLog,
     FeedItem,
     Integration,
     Job,
@@ -42,7 +44,10 @@ logger = logging.getLogger(__name__)
 # Таблицы тенанта в порядке удаления: сначала зависимые, потом их владельцы.
 # `chat_avatars` и `worker_heartbeats` сюда НЕ входят — они общие: аватарка
 # публичного канала одна на всех, отметка воркера не принадлежит никому.
+# Журнал Комментатора — первым: он ссылается и на каналы, и на источники.
 TENANT_TABLES = (
+    CommentLog,
+    CommenterSettings,
     MonitorChannel,
     Monitor,
     SentMessage,
@@ -89,8 +94,29 @@ async def export_account(db, user: User) -> dict:
                 "offset_hours": channel.offset_hours,
                 "extract_prompt": channel.extract_prompt,
                 "position": channel.position,
+                "publish_way": channel.publish_way,
+                "placeholder_text": channel.placeholder_text,
             }
         )
+
+    commenter = {
+        row.monitor_id: {
+            "mode": row.mode,
+            "precheck_enabled": row.precheck_enabled,
+            "skip_categories": row.skip_categories,
+            "writer_model": row.writer_model,
+            "writer_prompt": row.writer_prompt,
+            "daily_limit": row.daily_limit,
+            "delay_min_seconds": row.delay_min_seconds,
+            "delay_max_seconds": row.delay_max_seconds,
+            "replies_enabled": row.replies_enabled,
+            "replies_prompt": row.replies_prompt,
+        }
+        for row in await db.scalars(repo.query(CommenterSettings))
+    }
+    comments = list(
+        await db.scalars(repo.query(CommentLog).order_by(CommentLog.id.desc()))
+    )
 
     feed = list(await db.scalars(repo.query(FeedItem).order_by(FeedItem.id.desc())))
     journal = list(await db.scalars(repo.query(LogEntry).order_by(LogEntry.id.desc())))
@@ -107,6 +133,8 @@ async def export_account(db, user: User) -> dict:
                 "is_active": source.is_active,
                 "answer_prompt": source.answer_prompt,
                 "stop_words": source.stop_words,
+                "action_kind": source.action_kind,
+                "commenter": commenter.get(source.id),
                 "channels": by_source.get(source.id, []),
             }
             for source in sources
@@ -131,8 +159,27 @@ async def export_account(db, user: User) -> dict:
                 "status": entry.status,
                 "chat_title": entry.chat_title,
                 "details": entry.details,
+                "scenario": entry.scenario,
             }
             for entry in journal
+        ],
+        # Что Комментатор написал от имени человека (15.5) — его данные в том
+        # же смысле, что и лента.
+        "comments": [
+            {
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "kind": c.kind,
+                "status": c.status,
+                "mode": c.mode,
+                "chat_title": c.chat_title,
+                "post_url": c.post_url,
+                "post_summary": c.post_summary,
+                "skip_reason": c.skip_reason,
+                "comment_text": c.comment_text,
+                "comment_url": c.comment_url,
+                "sent_at": c.sent_at.isoformat() if c.sent_at else None,
+            }
+            for c in comments
         ],
     }
 
