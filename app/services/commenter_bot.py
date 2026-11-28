@@ -16,7 +16,11 @@
   снова приходит сообщение с тремя кнопками; кругов сколько угодно;
 - **срок кнопок — 24 часа от создания строки**, то есть от поста: позже
   бот отвечает «Пост устарел» и ничего не отправляет. Круги «Изменить» срок
-  не продлевают — комментарий под суточным постом уже никто не увидит.
+  не продлевают — комментарий под суточным постом уже никто не увидит;
+- **ответ на ответ** (15.10, `kind='reply'`) идёт теми же кнопками: в
+  сообщении — что это ответ человеку и цитата его реплики, «Отправить»
+  публикует его `publish_reply` в ветку, «Изменить» переписывает с промптом
+  ответов источника.
 
 **Кто что делает.** Апдейт Telegram принимает web (`app/api/bot.py`): он
 проверяет путь, секрет и отправителя, отвечает на нажатие и ставит задачу
@@ -151,11 +155,30 @@ def _placeholder_hangs(entry: CommentLog) -> bool:
     return entry.comment_message_id is not None
 
 
+def _is_reply(entry: CommentLog) -> bool:
+    return entry.kind == "reply"
+
+
 def approval_text(entry: CommentLog, *, hint: bool = True) -> str:
     """Текст сообщения на подтверждение. Всё, что пришло извне (название
     канала, суть, черновик), экранируется: это HTML для Telegram."""
     esc = html.escape
     title = entry.chat_title or "канал"
+    if _is_reply(entry):
+        # ответ на ответ (15.10): видно, что это ответ человеку, и что он сказал
+        lines = [
+            "<b>Ответ ждёт подтверждения</b>",
+            f"Ответ человеку в обсуждении канала <b>{esc(title)}</b>",
+            "Его реплика:",
+            f"<blockquote>{esc((entry.reply_to_text or '')[:SUMMARY_SHOWN])}"
+            "</blockquote>",
+        ]
+        if entry.post_url:
+            lines.append(f'<a href="{esc(entry.post_url)}">Открыть пост</a>')
+        reply = entry.comment_text or ""
+        shown = reply if len(reply) <= COMMENT_SHOWN else reply[:COMMENT_SHOWN] + "…"
+        lines += ["", "<b>Предлагаемый ответ:</b>", esc(shown)]
+        return "\n".join(lines)
     lines = ["<b>Комментарий ждёт подтверждения</b>", f"Канал: <b>{esc(title)}</b>"]
     summary = (entry.post_summary or "").strip()
     if summary:
@@ -413,7 +436,8 @@ class CommenterBot:
             approval_text(entry, hint=False) + "\n\n" + outcome,
             buttons=False,
         )
-        await self._log(db, entry, EVENT_REJECTED, "Комментарий отклонён", "SKIPPED")
+        what = "Ответ отклонён" if _is_reply(entry) else "Комментарий отклонён"
+        await self._log(db, entry, EVENT_REJECTED, what, "SKIPPED")
 
     async def _ask_input(self, db, chat, entry: CommentLog) -> None:
         repo = TenantRepo(db, entry.user_id)
@@ -448,6 +472,9 @@ class CommenterBot:
         from app.services import outbound
         from app.services.commenter_pipeline import (
             EVENT_REPLACED,
+            EVENT_REPLY_ERROR,
+            EVENT_REPLY_SENT,
+            EVENT_REPLY_SKIPPED,
             EVENT_SEND_ERROR,
             EVENT_SENT,
             EVENT_SKIPPED,
@@ -455,10 +482,11 @@ class CommenterBot:
             _reason,
         )
 
+        reply = _is_reply(entry)
         text = entry.comment_text or ""
         reason = forbidden_content(text)
         if not text.strip():
-            reason = "нет текста комментария"
+            reason = "нет текста ответа" if reply else "нет текста комментария"
         if reason:
             await self._keep(db, chat, entry, f"{reason}. Нажмите «Изменить».")
             return Step()
@@ -467,6 +495,9 @@ class CommenterBot:
             await self._keep(db, chat, entry, problem)
             return Step()
         settings, channel = loaded
+        if reply and not settings.replies_enabled:
+            await self._keep(db, chat, entry, "ответы на ответы у источника выключены")
+            return Step()
         try:
             client = await telegram.client_for(db, entry.user_id)
         except Exception as exc:  # noqa: BLE001 — исход сообщается владельцу
@@ -476,8 +507,19 @@ class CommenterBot:
             await self._keep(db, chat, entry, "Telegram-аккаунт не подключён")
             return Step()
 
-        placeholder = _placeholder_hangs(entry)
-        if placeholder:
+        placeholder = not reply and _placeholder_hangs(entry)
+        if reply:
+            result = await outbound.publish_reply(
+                db,
+                telegram,
+                client,
+                settings=settings,
+                entry=entry,
+                text=text,
+                channel_username=channel.chat_username,
+                alert=self.alert,
+            )
+        elif placeholder:
             result = await outbound.edit_comment(
                 db,
                 telegram,
@@ -513,16 +555,19 @@ class CommenterBot:
                 "<b>Заготовка заменена.</b>" if placeholder else "<b>Отправлено.</b>"
             )
             if entry.comment_url:
-                outcome += (
-                    f' <a href="{html.escape(entry.comment_url)}">Комментарий</a>'
-                )
+                label = "Ответ" if reply else "Комментарий"
+                outcome += f' <a href="{html.escape(entry.comment_url)}">{label}</a>'
             await _rewrite_message(
                 chat,
                 entry,
                 approval_text(entry, hint=False) + "\n\n" + outcome,
                 buttons=False,
             )
-            if placeholder:
+            if reply:
+                await self._log(
+                    db, entry, EVENT_REPLY_SENT, "Ответ опубликован", "SENT"
+                )
+            elif placeholder:
                 await self._log(db, entry, EVENT_REPLACED, "Заготовка заменена", "SENT")
             else:
                 await self._log(
@@ -542,12 +587,15 @@ class CommenterBot:
                 + f"\n\n<b>Не отправлено:</b> {html.escape(result.reason)}",
                 buttons=False,
             )
-        event = (
-            EVENT_SKIPPED
-            if result.refusal
-            in (outbound.QUOTA, outbound.FORBIDDEN_CONTENT, outbound.PAUSED)
-            else EVENT_SEND_ERROR
+        skipped = result.refusal in (
+            outbound.QUOTA,
+            outbound.FORBIDDEN_CONTENT,
+            outbound.PAUSED,
         )
+        if reply:
+            event = EVENT_REPLY_SKIPPED if skipped else EVENT_REPLY_ERROR
+        else:
+            event = EVENT_SKIPPED if skipped else EVENT_SEND_ERROR
         await self._log(db, entry, event, f"Не отправлен: {result.reason}", "ERROR")
         return Step()
 
@@ -627,6 +675,7 @@ class CommenterBot:
     async def _rewrite(self, db, entry: CommentLog, instruction: str, llm_caller):
         """LLM переписывает черновик с учётом указания владельца."""
         from app.services.commenter_pipeline import (
+            DEFAULT_REPLY_PROMPT,
             DEFAULT_WRITER_PROMPT,
             PLATFORM_RULES,
             AuthorFailure,
@@ -658,28 +707,33 @@ class CommenterBot:
                     repo.query(Monitor).where(Monitor.id == entry.monitor_id)
                 )
             ).first()
-        head = ((settings.writer_prompt if settings else "") or "").strip()
+        reply = _is_reply(entry)
+        if reply:
+            head = ((settings.replies_prompt if settings else "") or "").strip()
+            head = head or DEFAULT_REPLY_PROMPT
+        else:
+            head = ((settings.writer_prompt if settings else "") or "").strip()
+            head = head or DEFAULT_WRITER_PROMPT
         model = ((settings.writer_model if settings else "") or "").strip()
         caller = llm_caller or llm_caller_for(integration, secrets)
+        content = {
+            "канал": entry.chat_title or "",
+            "суть поста": entry.post_summary or "",
+        }
+        if reply:
+            content["ответ собеседника"] = entry.reply_to_text or ""
+        content["черновик"] = entry.comment_text or ""
+        content["указание владельца"] = instruction
         payload: dict[str, Any] = {
             "model": model or active_model(integration),
             "messages": [
                 {
                     "role": "system",
-                    "content": f"{head or DEFAULT_WRITER_PROMPT}\n\n"
-                    f"{PLATFORM_RULES}\n\n{REWRITE_CONTRACT}",
+                    "content": f"{head}\n\n{PLATFORM_RULES}\n\n{REWRITE_CONTRACT}",
                 },
                 {
                     "role": "user",
-                    "content": json.dumps(
-                        {
-                            "канал": entry.chat_title or "",
-                            "суть поста": entry.post_summary or "",
-                            "черновик": entry.comment_text or "",
-                            "указание владельца": instruction,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    "content": json.dumps(content, ensure_ascii=False),
                 },
             ],
         }

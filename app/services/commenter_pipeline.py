@@ -98,6 +98,12 @@ EVENT_AWAITING = "COMMENTER_AWAITING"  # ждёт подтверждения
 EVENT_SEND_ERROR = "COMMENTER_SEND_ERROR"  # ошибка отправки
 EVENT_ERROR = "COMMENTER_ERROR"  # автор не написал, нет ключа
 EVENT_PAUSED = "COMMENTER_PAUSED"  # аккаунт на паузе
+# Ответы на ответы (15.10)
+EVENT_REPLY_SENT = "COMMENTER_REPLY_SENT"  # ответ опубликован
+# ответ пропущен: автором, лимитом, запретом в тексте, устарел
+EVENT_REPLY_SKIPPED = "COMMENTER_REPLY_SKIPPED"
+EVENT_REPLY_AWAITING = "COMMENTER_REPLY_AWAITING"  # ответ ждёт подтверждения
+EVENT_REPLY_ERROR = "COMMENTER_REPLY_ERROR"  # ответ не ушёл: сбой автора, Telegram
 
 ALERT_NOT_REPLACED = "commenter-not-replaced"
 
@@ -150,6 +156,23 @@ RETRY_NO_SKIP = (
     "нужно заменить. Напиши комментарий в том же формате."
 )
 
+# Ответ на ответ (15.10): пользовательская часть по умолчанию — если
+# `replies_prompt` пуст. Платформенная часть та же и так же идёт последней.
+DEFAULT_REPLY_PROMPT = (
+    "Тебе ответили на твоё сообщение в обсуждении Telegram-канала. Ответь "
+    "собеседнику коротко — 1–2 предложения, — вежливо и по сути его реплики, "
+    "на её языке. Не спорь и не переходи на личности, ничего не рекламируй и "
+    "не повторяй свой прошлый комментарий."
+)
+CONTRACT_REPLY = (
+    "Ответ — только JSON-объект, без обёртки и текста вокруг:\n"
+    '{"skip": false, "reason": "", "comment": "<текст ответа>", '
+    '"summary": "<суть реплики собеседника одной фразой>"}\n'
+    "Если отвечать не стоит (оскорбление, провокация, спам, отвечать нечего), "
+    'ответь {"skip": true, "reason": "<почему, коротко>", "comment": "", '
+    '"summary": "<суть реплики одной фразой>"}.'
+)
+
 WARN_NOT_JSON = (
     "Предупреждение: ответ модели не в формате JSON — весь текст принят как комментарий"
 )
@@ -163,6 +186,13 @@ def writer_system_prompt(user_prompt: str | None, *, can_skip: bool) -> str:
     head = (user_prompt or "").strip() or DEFAULT_WRITER_PROMPT
     contract = CONTRACT_READY if can_skip else CONTRACT_PLACEHOLDER
     return f"{head}\n\n{PLATFORM_RULES}\n\n{contract}"
+
+
+def reply_system_prompt(user_prompt: str | None) -> str:
+    """Системный промпт ответа на ответ: промпт источника (или по умолчанию)
+    + те же платформенные правила + контракт ответа — правила последними."""
+    head = (user_prompt or "").strip() or DEFAULT_REPLY_PROMPT
+    return f"{head}\n\n{PLATFORM_RULES}\n\n{CONTRACT_REPLY}"
 
 
 def writer_schema(*, can_skip: bool) -> dict:
@@ -297,21 +327,22 @@ async def compose(
     channel_title: str,
     can_skip: bool,
     timeout: float = AUTHOR_TIMEOUT,
+    content: dict | None = None,
 ) -> Draft:
     """Попросить автора написать комментарий. Сбой — `AuthorFailure`.
 
     Способ Б (`can_skip=False`): ответ-пропуск — нарушение контракта, а не
     решение. Автора просят ещё раз с напоминанием (в пределах того же
     потолка времени); второй пропуск — сбой.
+
+    `content` — своё содержимое запроса вместо «канал + пост»: у ответа на
+    ответ (15.10) это ветка и реплика человека.
     """
+    if content is None:
+        content = {"канал": channel_title, "пост": post}
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system},
-        {
-            "role": "user",
-            "content": json.dumps(
-                {"канал": channel_title, "пост": post}, ensure_ascii=False
-            ),
-        },
+        {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
     ]
     payload: dict[str, Any] = {"model": model, "messages": messages}
     if provider == "openrouter":
@@ -398,6 +429,25 @@ class _Writer:
     provider: str
     model: str
     caller: Callable[[dict], Awaitable[tuple[str, int]]]
+
+
+def resolve_writer(
+    integration: Integration | None,
+    settings: CommenterSettings,
+    secrets: dict[str, str],
+    llm_caller=None,
+) -> tuple[_Writer | None, str]:
+    """Автор источника — провайдер, модель, вызов — или причина, почему его
+    нет. Общий для комментария (15.8) и ответа на ответ (15.10)."""
+    if integration is None or not integration.openrouter_enabled:
+        return None, "обработка ИИ выключена на вкладке «Интеграции»"
+    provider = active_provider(integration)
+    if not active_api_key(integration, secrets):
+        name = "Ollama" if provider == "ollama" else "OpenRouter"
+        return None, f"нет ключа {name} на вкладке «Интеграции»"
+    model = (settings.writer_model or "").strip() or active_model(integration)
+    caller = llm_caller or llm_caller_for(integration, secrets)
+    return _Writer(provider=provider, model=model, caller=caller), ""
 
 
 @dataclass
@@ -693,17 +743,9 @@ class CommenterPipeline:
         return run.secrets
 
     def _writer(self, run: _Run) -> tuple[_Writer | None, str]:
-        integration = run.integration
-        if integration is None or not integration.openrouter_enabled:
-            return None, "обработка ИИ выключена на вкладке «Интеграции»"
-        secrets = self._secrets(run)
-        provider = active_provider(integration)
-        if not active_api_key(integration, secrets):
-            name = "Ollama" if provider == "ollama" else "OpenRouter"
-            return None, f"нет ключа {name} на вкладке «Интеграции»"
-        model = (run.settings.writer_model or "").strip() or active_model(integration)
-        caller = run.llm_caller or llm_caller_for(integration, secrets)
-        return _Writer(provider=provider, model=model, caller=caller), ""
+        return resolve_writer(
+            run.integration, run.settings, self._secrets(run), run.llm_caller
+        )
 
     async def _precheck(self, run: _Run) -> bool:
         """Проверка d1.2-ultra. True — пост пропущен (строка закрыта)."""

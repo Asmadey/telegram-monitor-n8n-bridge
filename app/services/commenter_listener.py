@@ -47,6 +47,27 @@ Telethon после перезапуска ничего не вернёт. По�
 и только тогда — по каждому каналу читаются последние `CATCH_UP_LIMIT`
 постов и проходят тот же путь, что push-событие. Это не опрос: повторная
 сверка канал не читает.
+
+**Ответы на ответы (15.10).** У тенанта, где хотя бы у одного активного
+Комментатора включено «Отвечать на ответы», тот же обработчик слушает и
+группы обсуждения — те, где лежат наши сообщения за последние
+`REPLY_LISTEN_WINDOW` (строки `comment_log` с `comment_message_id`). Набор
+групп сверяется на тике вместе с каналами, идемпотентно. Сообщение группы —
+кандидат, только если оно ПРЯМО отвечает нашему сообщению
+(`reply_to.reply_to_msg_id` = наш `comment_message_id` в этой группе).
+
+**Ветка** — наш корневой комментарий под постом (`kind='comment'`) и наши
+ответы с `parent_id` = он. Ответ на наш ответ принадлежит ветке его корня.
+Потолки — 1 наш ответ одному человеку в ветке и 3 в ветке — проверяются до
+постановки задачи (по строкам журнала и ещё не начатым задачам) и ещё раз
+конвейером перед записью строки. Держит их код, а не база: «не больше трёх»
+уникальным индексом не выражается, а задачи Комментатора исполняются строго
+по одной (замок `_comment_lock` воркера) — между проверкой и вставкой
+второго исполнителя нет. База держит только ключ «на это сообщение уже
+отвечали» — от повтора обновления Telegram.
+
+Догона у ответов нет: реплика старше 15 минут не отвечается, а к
+перезапуску воркера свежих почти не остаётся.
 """
 
 from __future__ import annotations
@@ -73,15 +94,34 @@ from app.models import (
     MonitorChannel,
     TelegramAccount,
 )
-from app.services.jobs import STATUS_FAILED, enqueue_job
-from app.services.outbound import account_retry_after
+from app.services.jobs import (
+    STATUS_FAILED,
+    STATUS_PENDING,
+    STATUS_RUNNING,
+    enqueue_job,
+)
+from app.services.outbound import OUT_STATUSES, account_retry_after
 from app.services.stopwords import parse_stop_words
 from app.services.tg_pool import flood_guarded_call
 
 logger = logging.getLogger(__name__)
 
 KIND_COMMENT_POST = "comment_post"
+KIND_COMMENT_REPLY = "comment_reply"
 ACTION_COMMENTER = "commenter"
+
+# Группы обсуждения слушаются, пока в них есть наше сообщение моложе недели.
+# Обсуждение под постом живёт часы, редко дни: через неделю ответ на наш
+# комментарий почти не приходит, а набор чатов и выборка сверки растут с
+# каждым днём окна. Неделя — с запасом на пост, который обсуждают долго.
+REPLY_LISTEN_WINDOW = datetime.timedelta(days=7)
+# Потолки ветки (решение владельца).
+MAX_REPLIES_PER_THREAD = 3
+MAX_REPLIES_PER_PERSON = 1
+# Реплика человека хранится для бота и модели не длиннее — это цитата.
+REPLY_TEXT_KEPT = 2000
+# get_sender по кэшу: если сущности нет, Telethon идёт в Telegram — недолго.
+SENDER_TIMEOUT = 10.0
 
 # Пост старше — не комментируется (решение владельца): комментарий через
 # полчаса после поста уже никто не прочтёт первым.
@@ -154,6 +194,75 @@ def stop_word_hit(text: str, words: list[str]) -> str | None:
     return next((word for word in words if word in lowered), None)
 
 
+def replied_to(message) -> int | None:
+    """id сообщения, на которое ПРЯМО отвечает `message`, или None."""
+    target = getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None)
+    return target if isinstance(target, int) else None
+
+
+def reply_skip_reason(
+    message, sender, *, now: datetime.datetime | None = None
+) -> str | None:
+    """Почему реплике в группе не отвечаем — или None. Без базы: «сам»
+    по id аккаунта и потолки ветки проверяются потом."""
+    if getattr(message, "out", False):
+        return "своё сообщение"
+    if not isinstance(getattr(message, "from_id", None), types.PeerUser):
+        # от имени канала или группы (анонимный админ, связанный канал)
+        return "сообщение от имени канала или группы"
+    if sender is None:
+        return "отправитель неизвестен"
+    if getattr(sender, "bot", False):
+        return "сообщение бота"
+    if not post_text(message):
+        return "реплика без текста"
+    date = _aware(getattr(message, "date", None))
+    if date is None:
+        return "у реплики нет даты"
+    if (now or _utcnow()) - date > FRESH_FOR:
+        return "реплика старше 15 минут"
+    return None
+
+
+def counts_toward_caps(row: CommentLog) -> bool:
+    """Наш ответ, который занимает место в потолках ветки: ушёл, ждёт
+    подтверждения или ушёл ли — неизвестно. Пропуск, отказ владельца и
+    ошибка до отправки места не занимают — сообщения от нас нет."""
+    return (
+        row.status == "awaiting"
+        or row.status in OUT_STATUSES
+        or row.sent_at is not None
+        or row.comment_message_id is not None
+    )
+
+
+async def reply_cap_reason(
+    db,
+    user_id: int,
+    root_id: int,
+    sender_id: int,
+    *,
+    pending_senders: list[int] | None = None,
+) -> str | None:
+    """Потолки ветки: 1 наш ответ человеку, 3 — всего. `pending_senders` —
+    кому уже поставлены, но ещё не начаты ответы."""
+    senders = [
+        row.reply_to_sender_id
+        for row in await db.scalars(
+            TenantRepo(db, user_id)
+            .query(CommentLog)
+            .where(CommentLog.kind == "reply", CommentLog.parent_id == root_id)
+        )
+        if counts_toward_caps(row)
+    ]
+    senders += list(pending_senders or [])
+    if senders.count(sender_id) >= MAX_REPLIES_PER_PERSON:
+        return "этому человеку в ветке уже ответили"
+    if len(senders) >= MAX_REPLIES_PER_THREAD:
+        return f"в ветке уже {MAX_REPLIES_PER_THREAD} наших ответа"
+    return None
+
+
 async def _timed(awaitable: Awaitable, what: str):
     guard = asyncio.timeout(TELEGRAM_TIMEOUT)
     try:
@@ -172,6 +281,8 @@ class _Registration:
     client: Any
     handler: Callable[[Any], Awaitable[None]]
     chats: frozenset[int]
+    # группы обсуждения (15.10) — подмножество `chats`
+    groups: frozenset[int] = frozenset()
 
 
 class CommenterListener:
@@ -243,16 +354,55 @@ class CommenterListener:
             )
         return wanted
 
+    async def _wanted_groups(self, db) -> dict[int, set[int]]:
+        """{user_id: {id группы обсуждения}} — где ждать ответов (15.10).
+
+        Группа — там, где лежит наше сообщение (`comment_message_id`),
+        отправленное за `REPLY_LISTEN_WINDOW`, у источника-Комментатора,
+        который включён, не на паузе и с «Отвечать на ответы».
+        """
+        now = _utcnow()
+        rows = await db.execute(
+            select(
+                CommentLog.user_id,
+                CommentLog.discussion_chat_id,
+                CommenterSettings.paused_until,
+            )
+            .join(Monitor, Monitor.id == CommentLog.monitor_id)
+            .join(CommenterSettings, CommenterSettings.monitor_id == Monitor.id)
+            .where(
+                Monitor.action_kind == ACTION_COMMENTER,
+                Monitor.is_active.is_(True),
+                CommenterSettings.replies_enabled.is_(True),
+                CommentLog.discussion_chat_id.is_not(None),
+                CommentLog.comment_message_id.is_not(None),
+                CommentLog.sent_at >= now - REPLY_LISTEN_WINDOW,
+            )
+            .distinct()
+        )
+        groups: dict[int, set[int]] = {}
+        for user_id, chat_id, paused_until in rows:
+            until = _aware(paused_until)
+            if until is not None and until > now:
+                continue
+            groups.setdefault(user_id, set()).add(int(chat_id))
+        return groups
+
     async def reconcile(self, db) -> dict[str, int]:
         """Привести обработчики к базе. Упавший тенант не роняет остальных."""
         wanted = await self._wanted(db)
+        groups = await self._wanted_groups(db)
         # снимок сделан — читающая транзакция тика не держится на время сети
         await db.commit()
-        for user_id in sorted((self._pinned | set(self._registered)) - set(wanted)):
+        users = set(wanted) | set(groups)
+        for user_id in sorted((self._pinned | set(self._registered)) - users):
             await self._detach(user_id)
-        for user_id, channels in wanted.items():
+        for user_id in sorted(users):
+            channels = wanted.get(user_id, {})
             try:
-                await self._attach(db, user_id, channels)
+                await self._attach(
+                    db, user_id, channels, frozenset(groups.get(user_id, ()))
+                )
             except Exception as exc:  # noqa: BLE001 — один аккаунт не роняет тик
                 # каналы сняты в словари до цикла — откат их не обесценит
                 await db.rollback()
@@ -275,7 +425,13 @@ class CommenterListener:
         self.pool.unpin(user_id)
         logger.info("слушатель Комментатора тенанта %s снят", user_id)
 
-    async def _attach(self, db, user_id: int, channels: dict[int, dict]) -> None:
+    async def _attach(
+        self,
+        db,
+        user_id: int,
+        channels: dict[int, dict],
+        groups: frozenset[int] = frozenset(),
+    ) -> None:
         registration = self._registered.get(user_id)
         if registration is None and await account_retry_after(db, user_id):
             # FloodWait ещё идёт: подключение — тоже запрос к Telegram
@@ -314,7 +470,7 @@ class CommenterListener:
                 return
             fresh = True
 
-        chats = frozenset(channels)
+        chats = frozenset(channels) | groups
         if registration is not None and not fresh and registration.chats == chats:
             return  # уже слушает ровно это — повторный тик ничего не плодит
 
@@ -325,9 +481,12 @@ class CommenterListener:
                 logger.debug("старый обработчик не снят: %s", type(exc).__name__)
         handler = self._make_handler(user_id)
         client.add_event_handler(handler, events.NewMessage(chats=sorted(chats)))
-        self._registered[user_id] = _Registration(client, handler, chats)
+        self._registered[user_id] = _Registration(client, handler, chats, groups)
         logger.info(
-            "слушатель Комментатора тенанта %s: каналов %d", user_id, len(chats)
+            "слушатель Комментатора тенанта %s: каналов %d, групп обсуждения %d",
+            user_id,
+            len(channels),
+            len(groups),
         )
         if fresh:
             await self._catch_up(db, client, user_id, list(channels.values()))
@@ -409,6 +568,10 @@ class CommenterListener:
         async def _on_new_message(event) -> None:
             try:
                 if getattr(event, "is_group", False):
+                    # группа обсуждения: только ответы на наши сообщения (15.10)
+                    registration = self._registered.get(user_id)
+                    if registration is not None and registration.groups:
+                        await self.on_reply(user_id, event.chat_id, event.message)
                     return
                 await self.on_message(user_id, event.chat_id, event.message)
             except Exception as exc:  # noqa: BLE001 — цикл обновлений живёт дальше
@@ -468,6 +631,210 @@ class CommenterListener:
             # enqueue_job коммитит каждую задачу — здесь они уже в базе
             self._on_enqueued()
         return queued
+
+    # ------------------------------------------------------------------
+    # Ответы на ответы (15.10)
+    # ------------------------------------------------------------------
+
+    async def _sender(self, message):
+        """Отправитель реплики: из события, иначе из кэша Telethon."""
+        sender = getattr(message, "sender", None)
+        get_sender = getattr(message, "get_sender", None)
+        if sender is not None or not callable(get_sender):
+            return sender
+        try:
+            async with asyncio.timeout(SENDER_TIMEOUT):
+                return await get_sender()
+        except Exception as exc:  # noqa: BLE001 — неизвестный = не отвечаем
+            logger.info("отправитель реплики не узнан: %s", type(exc).__name__)
+            return None
+
+    async def on_reply(self, user_id: int, chat_id: int, message) -> int:
+        """Поставить `comment_reply` на прямой ответ нашему сообщению в
+        группе обсуждения. Сколько поставлено (0 или 1)."""
+        message_id = getattr(message, "id", None)
+        target = replied_to(message)
+        if not isinstance(message_id, int) or target is None:
+            return 0  # не ответ — обычная реплика в обсуждении
+        reason = reply_skip_reason(message, await self._sender(message))
+        if reason is not None:
+            logger.info(
+                "Комментатор: реплика %s в группе %s не отвечается — %s",
+                message_id,
+                chat_id,
+                reason,
+            )
+            return 0
+        sender_id = int(getattr(message, "sender_id", 0) or 0)
+        reply_date = _aware(message.date)
+        if reply_date is None or sender_id <= 0:
+            return 0
+
+        async with self._lock(user_id):
+            maker = self._sessionmaker()
+            async with maker() as db:
+                thread = await self._thread(db, user_id, chat_id, target, sender_id)
+                if thread is None:
+                    return 0
+                if await self._reply_already(db, user_id, chat_id, message_id):
+                    return 0
+                pending = await self._pending_replies(db, user_id, thread["root_id"])
+                cap = await reply_cap_reason(
+                    db,
+                    user_id,
+                    thread["root_id"],
+                    sender_id,
+                    pending_senders=pending,
+                )
+                if cap is not None:
+                    logger.info(
+                        "Комментатор %s: реплика %s не отвечается — %s",
+                        thread["monitor_public_id"],
+                        message_id,
+                        cap,
+                    )
+                    return 0
+                await enqueue_job(
+                    db,
+                    user_id=user_id,
+                    kind=KIND_COMMENT_REPLY,
+                    payload={
+                        **thread,
+                        "discussion_chat_id": int(chat_id),
+                        "reply_to_message_id": message_id,
+                        "reply_to_sender_id": sender_id,
+                        "reply_date": reply_date.isoformat(),
+                        "text": post_text(message)[:REPLY_TEXT_KEPT],
+                    },
+                )
+        if self._on_enqueued is not None:
+            self._on_enqueued()
+        return 1
+
+    async def _thread(
+        self, db, user_id: int, chat_id: int, target: int, sender_id: int
+    ) -> dict | None:
+        """Ветка, в которую пришёл ответ, — или None, если отвечать не нам,
+        не надо (ответы выключены, источник выключен или на паузе) или это
+        мы сами."""
+        repo = TenantRepo(db, user_id)
+        ours = (
+            await db.scalars(
+                repo.query(CommentLog)
+                .where(
+                    CommentLog.discussion_chat_id.in_(chat_keys(chat_id)),
+                    CommentLog.comment_message_id == target,
+                )
+                .order_by(CommentLog.id)
+                .limit(1)
+            )
+        ).first()
+        if ours is None:
+            return None  # ответ на чужое сообщение
+        root = ours
+        if ours.kind == "reply":
+            if ours.parent_id is None:
+                return None
+            root = (
+                await db.scalars(
+                    repo.query(CommentLog).where(CommentLog.id == ours.parent_id)
+                )
+            ).first()
+        if root is None or root.kind != "comment" or root.monitor_id is None:
+            return None
+        source = (
+            await db.scalars(
+                repo.query(Monitor).where(
+                    Monitor.id == root.monitor_id,
+                    Monitor.action_kind == ACTION_COMMENTER,
+                    Monitor.is_active.is_(True),
+                )
+            )
+        ).first()
+        settings = (
+            await db.scalars(
+                repo.query(CommenterSettings).where(
+                    CommenterSettings.monitor_id == root.monitor_id
+                )
+            )
+        ).first()
+        if source is None or settings is None or not settings.replies_enabled:
+            return None
+        until = _aware(settings.paused_until)
+        if until is not None and until > _utcnow():
+            return None
+        account = (await db.scalars(repo.query(TelegramAccount).limit(1))).first()
+        own_id = account.tg_user_id if account is not None else None
+        if own_id is not None and own_id == sender_id:
+            return None  # сами себе не отвечаем
+        return {
+            "monitor_public_id": source.public_id,
+            "root_id": root.id,
+            "replied_id": ours.id,
+        }
+
+    async def _reply_already(
+        self, db, user_id: int, chat_id: int, message_id: int
+    ) -> bool:
+        """На это сообщение уже отвечали или ответ уже в очереди."""
+        repo = TenantRepo(db, user_id)
+        keys = chat_keys(chat_id)
+        logged = (
+            await db.scalars(
+                repo.query(CommentLog)
+                .where(
+                    CommentLog.kind == "reply",
+                    CommentLog.discussion_chat_id.in_(keys),
+                    CommentLog.reply_to_message_id == message_id,
+                )
+                .limit(1)
+            )
+        ).first()
+        if logged is not None:
+            return True
+        since = _utcnow() - DEDUP_WINDOW
+        for payload in await self._reply_jobs(db, user_id, since=since):
+            if (
+                payload.get("discussion_chat_id") in keys
+                and payload.get("reply_to_message_id") == message_id
+            ):
+                return True
+        return False
+
+    async def _pending_replies(self, db, user_id: int, root_id: int) -> list[int]:
+        """Кому в ветке ответ поставлен, но строки журнала ещё нет."""
+        return [
+            int(payload.get("reply_to_sender_id") or 0)
+            for payload in await self._reply_jobs(
+                db, user_id, statuses=(STATUS_PENDING, STATUS_RUNNING)
+            )
+            if payload.get("root_id") == root_id and payload.get("entry_id") is None
+        ]
+
+    async def _reply_jobs(
+        self,
+        db,
+        user_id: int,
+        *,
+        since: datetime.datetime | None = None,
+        statuses: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        stmt = TenantRepo(db, user_id).query(Job).where(Job.kind == KIND_COMMENT_REPLY)
+        if statuses is not None:
+            stmt = stmt.where(Job.status.in_(statuses))
+        else:
+            stmt = stmt.where(Job.status != STATUS_FAILED)
+        if since is not None:
+            stmt = stmt.where(Job.created_at >= since)
+        payloads = []
+        for job in await db.scalars(stmt):
+            try:
+                payload = json.loads(job.payload_json or "{}")
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                payloads.append(payload)
+        return payloads
 
     async def _targets(self, db, user_id: int, chat_id: int) -> list[dict]:
         """Включённые каналы активных Комментаторов владельца с этим чатом.
