@@ -5417,3 +5417,40 @@ Telethon (`types.Channel`, `ChatBannedRights`) и на двойнике клие
 
 **Дальше.** 15.8 — конвейер `comment_post` на место заглушки; учесть, что дубль задачи
 отсекается и по `done`, пока журнал не пишется.
+
+## 2026-11-28 — Фаза 15, задача 15.8: конвейер `comment_post`
+
+**Сделано.** `app/services/commenter_pipeline.py` — `CommenterPipeline`; воркер вместо
+заглушки зовёт `self.commenter.run(...)` и, если шаг вернул `defer_until`, пишет новый
+payload в задачу и бросает `JobDeferred`. Порядок: источник/канал выключен или удалён —
+задача завершается без строки журнала; пауза — событие `COMMENTER_PAUSED`; пост старше
+15 мин — skipped «пост устарел»; лимит исчерпан — skipped до вызова модели; `claim_post`;
+проверка d1.2-ultra (при `precheck_enabled` и ключе OpenRouter, при любом активном
+провайдере; `None` — пометка в `error`, пост дальше). Способ А: автор → skip (skipped с
+причиной) / `approve` (`awaiting` + `notify_approval`, TODO 15.9) / `auto` (задержка →
+`publish_comment`). Способ Б: задержка → заготовка → автор без пропуска (skip — одна
+повторная просьба; второй skip, пусто, испорченный JSON, сбой, 60 с — `not_replaced` +
+`alert_owner`) → `edit_comment` (`auto`) или `awaiting` (`approve`). Между шагами в payload
+только `entry_id`, `stage`, `deadline`, `notes`; текст — в `comment_log.comment_text`.
+`add_log(scenario=...)`, события `EVENT_*` со сценарием `commenter`. Токены проверки и
+автора — в строку и `_add_tokens`. Промпт по умолчанию и платформенные правила (формат
+JSON, запреты) — константы модуля для 15.11. `daily_quota_left` считает и строки с
+`comment_message_id` (заготовка Б+подтверждение висит со статусом `awaiting`).
+
+**Подтверждено.** `tests/test_176_commenter_pipeline.py` — 32 зелёных (красная фаза: 28 на
+`assert` «у воркера нет конвейера», остальные — на отсутствии модуля/заглушке, один на
+`TypeError` сигнатуры `add_log`). Тест 15.7 про заглушку переписан на стык слушатель →
+конвейер (утверждение «comment_log не трогается» стало ложным по замыслу). Полный прогон
+1224 passed, 9 skipped; ruff check/format, mypy чисты. Миграций нет.
+
+**Не подтверждено.** Живые Telegram и LLM не вызывались. Сообщение в бот с кнопками —
+15.9 (`notify_approval` — заглушка). Реальная задержка не меньше интервала тика (~30 с):
+отложенная задача берётся следующим тиком.
+
+**Не сработало / ловушки.** В тестах `db.expire_all()` обесценивает и `user`, и `job`
+посева — `user.id` после него даёт MissingGreenlet; id берётся через
+`inspect(obj).identity`. `publish_comment`/`edit_comment` при успехе обнуляют `error` —
+пометки конвейера дописываются только на последнем шаге (`_finish`).
+
+**Дальше.** 15.9 — бот: заменить `notify_approval`, «Отправить» для А — `publish_comment`
+по `awaiting`, для Б — `edit_comment` по висящей заготовке.

@@ -38,7 +38,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from telethon import errors
 
@@ -318,7 +318,10 @@ async def daily_quota_left(
     """Сколько сообщений источник ещё может отправить: скользящие 24 часа.
 
     Считаются строки со статусом из OUT_STATUSES — и комментарии, и ответы
-    (решение владельца: ответы входят в тот же лимит).
+    (решение владельца: ответы входят в тот же лимит). И любая строка, у
+    которой есть `comment_message_id` (15.8): заготовка способа Б в режиме
+    подтверждения висит в группе со статусом `awaiting` (или `rejected` после
+    «Отклонить») — сообщение лежит, значит, оно в лимите.
     """
     since = (now or _utcnow()) - QUOTA_WINDOW
     rows = (
@@ -326,7 +329,10 @@ async def daily_quota_left(
         .query(CommentLog)
         .where(
             CommentLog.monitor_id == monitor_id,
-            CommentLog.status.in_(OUT_STATUSES),
+            or_(
+                CommentLog.status.in_(OUT_STATUSES),
+                CommentLog.comment_message_id.is_not(None),
+            ),
             CommentLog.sent_at >= since,
         )
         .subquery()
