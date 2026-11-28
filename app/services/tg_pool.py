@@ -14,7 +14,12 @@ auth-key это AUTH_KEY_DUPLICATED, Telegram может убить сессию
   get() внутрь блокировки не лезет;
 - клиент строится фабрикой (в тестах — фейк): пул не знает, как
   устроен Telethon, он только держит/вытесняет/отключает;
-- строка сессии передаётся УЖЕ расшифрованной (decrypt — не дело пула).
+- строка сессии передаётся УЖЕ расшифрованной (decrypt — не дело пула);
+- закреплённые клиенты (pin/unpin, задача 15.7): слушатель Комментатора
+  держит клиента подключённым постоянно — отключённый клиент не получает
+  push-обновлений, и пост проходит мимо. Закреплённых не трогают ни щётка
+  простоя, ни LRU, и в лимит они не входят: лимит — про клиентов «по
+  требованию», а постоянных считает и тревожит слушатель (> 100).
 
 FloodWait (правило AGENTS.md: НЕ ретраить сразу):
 flood_guarded_call ловит FloodWaitError, отдаёт retry_after в
@@ -84,6 +89,24 @@ class TelegramClientPool:
         # OrderedDict: порядок = LRU (слева самые «холодные»)
         self._entries: OrderedDict[int, _Entry] = OrderedDict()
         self._locks: dict[int, asyncio.Lock] = {}
+        # закрепление — по user_id, а не по клиенту: закрепить можно до
+        # подключения, и перелогин (новый клиент) закрепления не снимает
+        self._pinned: set[int] = set()
+
+    def pin(self, user_id: int) -> None:
+        """Держать клиента пользователя вне щётки простоя и вне LRU."""
+        self._pinned.add(user_id)
+
+    def unpin(self, user_id: int) -> None:
+        """Вернуть клиента под обычные правила: простой и LRU снова действуют.
+
+        Клиент не отключается сразу: им может пользоваться опрос сводки, а
+        простаивающего щётка уберёт сама.
+        """
+        self._pinned.discard(user_id)
+
+    def is_pinned(self, user_id: int) -> bool:
+        return user_id in self._pinned
 
     def size(self) -> int:
         """Живые клиенты в пуле (для мониторинга и тестов)."""
@@ -133,10 +156,15 @@ class TelegramClientPool:
             await entry.client.disconnect()
 
     async def _evict_over_limit(self) -> None:
-        """Лимит пробит — отключаем самых «холодных» (LRU, голова OrderedDict)."""
-        while len(self._entries) > self._limit:
-            user_id, _ = next(iter(self._entries.items()))
-            await self._drop(user_id)
+        """Лимит пробит — отключаем самых «холодных» (LRU, голова OrderedDict).
+
+        Закреплённые не вытесняются и в лимит не входят.
+        """
+        while True:
+            loose = [uid for uid in self._entries if uid not in self._pinned]
+            if len(loose) <= self._limit:
+                return
+            await self._drop(loose[0])
 
     async def sweep_idle(self) -> int:
         """Отключить клиентов, простаивающих дольше idle_timeout.
@@ -149,7 +177,8 @@ class TelegramClientPool:
         stale = [
             user_id
             for user_id, entry in self._entries.items()
-            if now - entry.last_used > self._idle_timeout
+            if user_id not in self._pinned
+            and now - entry.last_used > self._idle_timeout
         ]
         for user_id in stale:
             entry = self._entries.pop(user_id)

@@ -74,6 +74,7 @@ from app.services.channels import (
     entity_name,
 )
 from app.services.cleanup import purge_older_than
+from app.services.commenter_listener import KIND_COMMENT_POST, CommenterListener
 from app.services.dedup import filter_new
 from app.services.dispatch import dispatch, store_avatar
 from app.services.findings import (
@@ -335,6 +336,14 @@ class Worker:
         self.llm = process_messages_batch_with_llm
         self._stop = asyncio.Event()
         self._leadership: Callable[[], Awaitable[bool]] | None = None
+        # Слушатель Комментатора (15.7). Сессиймейкер — лениво, как у тика:
+        # обработчику нужна СВОЯ сессия, а не сессия тика.
+        self.listener = CommenterListener(
+            pool=self.pool,
+            telegram=self.telegram,
+            sessionmaker=lambda: self._sessionmaker or get_sessionmaker(),
+            resolve=self._resolve_channel,
+        )
 
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
@@ -371,6 +380,14 @@ class Worker:
                 db, WORKER_NAME, leader=True, fingerprint=key_fingerprint()
             )
             await requeue_hung_jobs(db)
+            # Сверка слушателей — до очереди: догон ставит `comment_post`, и
+            # они разбираются в этом же тике. Только лидер: тик вызывается
+            # лишь после проверки лидерства.
+            try:
+                await self.listener.reconcile(db)
+            except Exception as exc:  # noqa: BLE001 — слушатель не стоит тика
+                await db.rollback()
+                logger.warning("сверка слушателей упала: %s", redact(_reason(exc)))
             await self.run_jobs(db)
             await self.run_schedule(db)
             await self.run_cleanup(db)
@@ -519,6 +536,18 @@ class Worker:
             if source is None:
                 raise LookupError("источник не найден у владельца задачи")
             await self.check_source(db, source)
+        elif job.kind == KIND_COMMENT_POST:
+            # TODO(15.8): конвейер Комментатора (проверка → способ → автор →
+            # режим → отправка → comment_log). Пока — заглушка, которая
+            # НЕ трогает comment_log: строка-ключ «один комментарий на пост»
+            # заблокировала бы пост навсегда, и после включения конвейера
+            # его было бы не прокомментировать.
+            logger.info(
+                "конвейер Комментатора ещё не включён (15.8): пост %s источника %s "
+                "пропущен",
+                payload.get("post_id"),
+                payload.get("monitor_public_id"),
+            )
         else:
             raise ValueError(f"неизвестный вид задачи: {job.kind}")
 
