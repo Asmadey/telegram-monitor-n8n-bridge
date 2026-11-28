@@ -19,6 +19,10 @@ from app.security.sessions import SESSION_COOKIE, read_session_id
 CSRF_COOKIE = "csrf_token"
 CSRF_HEADER = "x-csrf-token"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
+# Входы без cookie-аутентификации — CSRF им не угрожает: подделывают запрос
+# с чужими cookie, а здесь cookie не читаются вовсе. Webhook бота (15.9)
+# зовёт Telegram; его удостоверение — секрет в заголовке, а не сессия.
+CSRF_EXEMPT_PREFIXES = ("/api/bot/webhook/",)
 _SALT = "csrf"
 
 

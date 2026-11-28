@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from app.db import TenantRepo
 from app.deps import get_tenant_repo, require_user
 from app.models import Integration
+from app.services import bot_api
 from app.services.integrations import (
     integration_secrets,
     save_integration_secrets,
@@ -275,6 +276,9 @@ async def get_telegram_forward(repo: TenantRepo = Depends(get_tenant_repo)) -> d
         "bot_token_masked": mask(token),
         "sender_id": (row.telegram_sender_id if row else "") or "",
         "is_enabled": bool(row.telegram_forward_enabled) if row else False,
+        # Статус входящего webhook (15.9): поставлен ли и почему нет. Ни путь,
+        # ни секрет наружу не уходят — это удостоверение входа Telegram.
+        "webhook": bot_api.webhook_status(row, token),
     }
 
 
@@ -282,6 +286,10 @@ async def get_telegram_forward(repo: TenantRepo = Depends(get_tenant_repo)) -> d
 async def save_telegram_forward(
     req: TelegramForwardConfig, repo: TenantRepo = Depends(get_tenant_repo)
 ) -> dict:
+    row, before = await _secrets(repo)
+    old_token = before.get("telegram_bot_token", "")
+    # снимок ДО коммитов ниже: после них поле строки — ленивая загрузка
+    had_webhook = bool(row is not None and row.bot_webhook_path)
     if req.bot_token is not None:
         await save_integration_secrets(repo.db, repo.user_id, bot_token=req.bot_token)
     await _apply_config(
@@ -291,6 +299,16 @@ async def save_telegram_forward(
             "telegram_forward_enabled": req.is_enabled,
         },
     )
+    # Webhook бота (15.9) следует за токеном: удалили — снимаем тем токеном,
+    # что был; сменили — снимаем со старого бота и ставим на новый; токен
+    # есть, а webhook нет (сохранён до 15.9 или Telegram отказал) — ставим.
+    new_token = req.bot_token if req.bot_token is not None else old_token
+    webhook_error = ""
+    if old_token and old_token != new_token:
+        await bot_api.remove_webhook(repo.db, repo.user_id, old_token)
+    if new_token and (req.bot_token is not None or not had_webhook):
+        status = await bot_api.install_webhook(repo.db, repo.user_id)
+        webhook_error = status.get("error", "")
     await add_log(
         repo.db,
         repo.user_id,
@@ -298,7 +316,18 @@ async def save_telegram_forward(
         "Сохранены настройки пересылки в Telegram",
         "SUCCESS",
     )
-    return await get_telegram_forward(repo)
+    if webhook_error:
+        await add_log(
+            repo.db,
+            repo.user_id,
+            "SETTINGS",
+            f"Webhook бота не поставлен: {webhook_error}",
+            "ERROR",
+        )
+    result = await get_telegram_forward(repo)
+    if webhook_error:
+        result["webhook"] = {**result["webhook"], "error": webhook_error}
+    return result
 
 
 # --------------------------------------------------------------------------

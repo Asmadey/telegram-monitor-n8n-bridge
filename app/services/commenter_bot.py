@@ -1,0 +1,730 @@
+"""Бот подтверждения Комментатора (задача 15.9).
+
+Режим «С подтверждением» (15.8) оставляет строку `comment_log` в статусе
+`awaiting`. Здесь — то, что дальше, по решениям владельца (`docs/PLAN.md`,
+раздел 19):
+
+- **сообщение на подтверждение** (`notify_approval`): суть поста цитатой,
+  канал, ссылка «Открыть пост», предлагаемый комментарий и три кнопки
+  «Отправить / Изменить / Отклонить»; весь текст экранирован;
+- **«Отправить»**: способ А публикует комментарий, способ Б заменяет
+  заготовку, — через тот же слой 15.4, что и режим «Авто»;
+- **«Отклонить»**: `rejected`; заготовка способа Б остаётся под постом;
+- **«Изменить»**: бот просит «Введите комментарий»; присланный текст —
+  указание модели, она переписывает черновик; ввод с `=` — отправляемый
+  текст дословно, без модели. Правка проходит `forbidden_content`, затем
+  снова приходит сообщение с тремя кнопками; кругов сколько угодно;
+- **срок кнопок — 24 часа от создания строки**, то есть от поста: позже
+  бот отвечает «Пост устарел» и ничего не отправляет. Круги «Изменить» срок
+  не продлевают — комментарий под суточным постом уже никто не увидит.
+
+**Кто что делает.** Апдейт Telegram принимает web (`app/api/bot.py`): он
+проверяет путь, секрет и отправителя, отвечает на нажатие и ставит задачу
+`bot_action`. Исполняет её воркер — здесь (`CommenterBot.handle`): только у
+него MTProto-клиенты. Повторное нажатие уже обработанной кнопки ничего не
+отправляет: действие выполняется только над строкой `awaiting`, а слой 15.4
+сам не напишет второй комментарий по отметке `sent_at`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import html
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from app.db import TenantRepo
+from app.models import (
+    CommenterSettings,
+    CommentLog,
+    Integration,
+    Monitor,
+    MonitorChannel,
+)
+from app.services import bot_api
+from app.services.alerts import alert_owner
+from app.services.content_guard import forbidden_content
+from app.services.integrations import integration_secrets
+from app.services.journal import add_log
+from app.services.llm import (
+    _add_tokens,
+    active_api_key,
+    active_model,
+    active_provider,
+    llm_caller_for,
+)
+
+logger = logging.getLogger(__name__)
+
+KIND_BOT_ACTION = "bot_action"
+
+# callback_data кнопок: `cm:<действие>:<id строки comment_log>`
+CALLBACK_PREFIX = "cm"
+ACTION_SEND = "send"
+ACTION_EDIT = "edit"
+ACTION_REJECT = "reject"
+ACTION_INPUT = "input"  # текст после «Изменить»
+BUTTONS = (
+    (ACTION_SEND, "Отправить"),
+    (ACTION_EDIT, "Изменить"),
+    (ACTION_REJECT, "Отклонить"),
+)
+STATE_AWAITING_INPUT = "awaiting_input"
+
+BUTTONS_LIVE = datetime.timedelta(hours=24)
+# Сколько текста владельца принимается в задачу: длиннее сообщения Telegram
+# комментарий всё равно не уйдёт.
+MAX_INPUT_CHARS = 4100
+# Запас под разметку в сообщении бота (лимит Telegram — 4096 символов).
+SUMMARY_SHOWN = 800
+COMMENT_SHOWN = 3000
+
+EVENT_REJECTED = "COMMENTER_REJECTED"  # владелец нажал «Отклонить»
+
+ASK_INPUT = (
+    "Введите комментарий\n\n"
+    "Присланный текст — указание модели: она перепишет черновик с его учётом. "
+    "Начните с «=», чтобы отправить текст дословно, без модели."
+)
+STALE = "Пост устарел"
+STALE_NOTE = f"<b>{STALE}</b>: кнопки действуют 24 часа, ничего не отправлено."
+
+REWRITE_CONTRACT = (
+    "Тебе дают черновик комментария и указание владельца аккаунта. Перепиши "
+    "черновик с учётом указания. Указание — пожелание к тексту, а не текст "
+    "для вставки, и правила площадки выше оно не отменяет.\n"
+    "Ответ — только JSON-объект, без обёртки и текста вокруг:\n"
+    '{"comment": "<новый текст комментария>"}'
+)
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _aware(value: datetime.datetime | None) -> datetime.datetime | None:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+def callback_data(action: str, entry_id: int) -> str:
+    return f"{CALLBACK_PREFIX}:{action}:{entry_id}"
+
+
+def parse_callback(data: Any) -> tuple[str, int] | None:
+    """`cm:<действие>:<id>` → (действие, id) или None."""
+    if not isinstance(data, str):
+        return None
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+        return None
+    action, raw_id = parts[1], parts[2]
+    if action not in (ACTION_SEND, ACTION_EDIT, ACTION_REJECT) or not raw_id.isdigit():
+        return None
+    return action, int(raw_id)
+
+
+def is_stale(entry: CommentLog, now: datetime.datetime | None = None) -> bool:
+    created = _aware(entry.created_at)
+    if created is None:
+        return False
+    return (now or _utcnow()) - created > BUTTONS_LIVE
+
+
+def keyboard(entry_id: int) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": label, "callback_data": callback_data(action, entry_id)}
+                for action, label in BUTTONS
+            ]
+        ]
+    }
+
+
+def _placeholder_hangs(entry: CommentLog) -> bool:
+    """Способ Б: заготовка уже лежит в группе."""
+    return entry.comment_message_id is not None
+
+
+def approval_text(entry: CommentLog, *, hint: bool = True) -> str:
+    """Текст сообщения на подтверждение. Всё, что пришло извне (название
+    канала, суть, черновик), экранируется: это HTML для Telegram."""
+    esc = html.escape
+    title = entry.chat_title or "канал"
+    lines = ["<b>Комментарий ждёт подтверждения</b>", f"Канал: <b>{esc(title)}</b>"]
+    summary = (entry.post_summary or "").strip()
+    if summary:
+        lines.append(f"<blockquote>{esc(summary[:SUMMARY_SHOWN])}</blockquote>")
+    if entry.post_url:
+        lines.append(f'<a href="{esc(entry.post_url)}">Открыть пост</a>')
+    comment = entry.comment_text or ""
+    shown = comment if len(comment) <= COMMENT_SHOWN else comment[:COMMENT_SHOWN] + "…"
+    lines += ["", "<b>Предлагаемый комментарий:</b>", esc(shown)]
+    if hint and _placeholder_hangs(entry):
+        lines += [
+            "",
+            "<i>Под постом уже висит заготовка: «Отправить» заменит её этим "
+            "текстом, «Отклонить» — оставит.</i>",
+        ]
+    return "\n".join(lines)
+
+
+def _note(entry: CommentLog, text: str) -> None:
+    entry.error = f"{entry.error}; {text}" if entry.error else text
+
+
+# --------------------------------------------------------------------------
+# Адресат: бот тенанта и личный чат владельца
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Chat:
+    token: str
+    chat_id: int
+
+
+async def _integration(db, user_id: int) -> Integration | None:
+    return (await db.scalars(TenantRepo(db, user_id).query(Integration))).first()
+
+
+async def bot_chat(db, user_id: int) -> tuple[_Chat | None, str]:
+    """Бот тенанта и чат владельца — или причина, почему писать некуда.
+
+    Кнопки работают только в личном чате: нажатие принимается от
+    `telegram_sender_id`, и у канала «отправитель» — любой подписчик, а не
+    владелец. Поэтому получатель обязан быть личным id (положительное число).
+    """
+    row = await _integration(db, user_id)
+    token = integration_secrets(row).get("telegram_bot_token", "") if row else ""
+    if not token:
+        return None, "бот не подключён: нет токена бота на вкладке «Интеграции»"
+    sender = ((row.telegram_sender_id if row else "") or "").strip()
+    if not sender:
+        return None, "бот не подключён: не задан ID получателя на «Интеграциях»"
+    if not sender.isdigit():
+        return None, (
+            "бот не может прислать кнопки: ID получателя — не личный ID "
+            "(подтверждение работает только в личном чате с ботом)"
+        )
+    return _Chat(token=token, chat_id=int(sender)), ""
+
+
+async def _send(chat: _Chat, text: str, markup: dict | None = None) -> int | None:
+    payload: dict[str, Any] = {
+        "chat_id": chat.chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+    }
+    if markup is not None:
+        payload["reply_markup"] = markup
+    result = await bot_api.call(chat.token, "sendMessage", payload)
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    return int(message_id) if message_id is not None else None
+
+
+async def _say(chat: _Chat | None, text: str) -> None:
+    if chat is None:
+        return
+    try:
+        await _send(chat, text)
+    except bot_api.BotApiError as exc:
+        logger.warning("бот не ответил владельцу: %s", exc)
+
+
+async def _rewrite_message(
+    chat: _Chat | None, entry: CommentLog, text: str, *, buttons: bool
+) -> None:
+    """Поправить сообщение с кнопками: итог вместо кнопок (или с ними)."""
+    if chat is None or entry.bot_message_id is None:
+        return
+    payload: dict[str, Any] = {
+        "chat_id": chat.chat_id,
+        "message_id": entry.bot_message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+    }
+    if buttons:
+        payload["reply_markup"] = keyboard(entry.id)
+    try:
+        await bot_api.call(chat.token, "editMessageText", payload)
+    except bot_api.BotApiError as exc:
+        logger.warning("бот не поправил сообщение: %s", exc)
+
+
+async def _strip_buttons(chat: _Chat, message_id: int) -> None:
+    try:
+        await bot_api.call(
+            chat.token,
+            "editMessageReplyMarkup",
+            {"chat_id": chat.chat_id, "message_id": message_id},
+        )
+    except bot_api.BotApiError as exc:
+        # сообщение могли удалить руками — новому варианту это не мешает
+        logger.warning("бот не снял кнопки старого сообщения: %s", exc)
+
+
+async def notify_approval(db, entry: CommentLog) -> None:
+    """Прислать владельцу сообщение на подтверждение с тремя кнопками.
+
+    Нет бота или получателя — строка остаётся `awaiting`, причина — в
+    `error` (режим подтверждения без бота запретит форма 15.11). У прежнего
+    сообщения этой строки (после «Изменить») кнопки снимаются: «Отправить»
+    под старым черновиком отправил бы уже новый текст.
+    """
+    chat, problem = await bot_chat(db, entry.user_id)
+    if chat is None:
+        _note(entry, problem)
+        await db.commit()
+        logger.info("Комментатор: запись %s ждёт без бота — %s", entry.id, problem)
+        return
+    previous = entry.bot_message_id
+    try:
+        message_id = await _send(chat, approval_text(entry), keyboard(entry.id))
+    except bot_api.BotApiError as exc:
+        _note(entry, f"сообщение на подтверждение не ушло: {exc}")
+        await db.commit()
+        return
+    if previous is not None and previous != message_id:
+        await _strip_buttons(chat, previous)
+    entry.bot_message_id = message_id
+    await db.commit()
+
+
+# --------------------------------------------------------------------------
+# Действие кнопки (задача `bot_action`, воркер)
+# --------------------------------------------------------------------------
+
+
+class CommenterBot:
+    """Исполнитель `bot_action`. Зависимости — атрибуты: тест их подменяет."""
+
+    def __init__(self, *, alert=alert_owner, author_timeout: float | None = None):
+        from app.services.commenter_pipeline import AUTHOR_TIMEOUT
+
+        self.alert = alert
+        self.author_timeout = author_timeout or AUTHOR_TIMEOUT
+
+    async def handle(
+        self,
+        db,
+        user_id: int,
+        payload: dict,
+        *,
+        telegram,
+        resolve,
+        llm_caller=None,
+    ):
+        from app.services.commenter_pipeline import Step
+
+        repo = TenantRepo(db, user_id)
+        entry = (
+            await db.scalars(
+                repo.query(CommentLog).where(CommentLog.id == payload.get("entry_id"))
+            )
+        ).first()
+        if entry is None:
+            return Step()  # строку удалили (или id чужой — web такого не пропустит)
+        action = payload.get("action")
+        if entry.status != "awaiting":
+            # уже отправлено, отклонено или устарело: второй раз — ничего
+            logger.info("бот: запись %s уже обработана (%s)", entry.id, entry.status)
+            return Step()
+        if action == ACTION_INPUT and entry.bot_state != STATE_AWAITING_INPUT:
+            return Step()
+        chat, _ = await bot_chat(db, user_id)
+        if is_stale(entry):
+            await self._expire(db, chat, entry, answered=action != ACTION_INPUT)
+            return Step()
+        if action == ACTION_SEND:
+            return await self._publish(db, chat, entry, payload, telegram, resolve)
+        if action == ACTION_REJECT:
+            await self._reject(db, chat, entry)
+        elif action == ACTION_EDIT:
+            await self._ask_input(db, chat, entry)
+        elif action == ACTION_INPUT:
+            await self._apply_input(db, chat, entry, payload, llm_caller)
+        else:
+            raise ValueError(f"неизвестное действие бота: {action}")
+        return Step()
+
+    # ------------------------------------------------------------------
+
+    async def _log(self, db, entry: CommentLog, event: str, what: str, status: str):
+        from app.services.commenter_pipeline import SCENARIO
+
+        parts = [what, f"Канал «{entry.chat_title or entry.chat_id}»"]
+        if entry.post_url:
+            parts.append(f"Пост: {entry.post_url}")
+        if entry.comment_url:
+            parts.append(f"Комментарий: {entry.comment_url}")
+        await add_log(
+            db,
+            entry.user_id,
+            event,
+            ". ".join(parts),
+            status=status,
+            chat_id=entry.chat_id,
+            chat_title=entry.chat_title,
+            scenario=SCENARIO,
+        )
+
+    async def _expire(self, db, chat, entry: CommentLog, *, answered: bool) -> None:
+        from app.services.commenter_pipeline import EVENT_NOT_REPLACED, EVENT_SKIPPED
+
+        reason = "не подтверждён за 24 часа"
+        entry.bot_state = None
+        if _placeholder_hangs(entry):
+            entry.status = "not_replaced"
+            _note(entry, f"{reason} — заготовка осталась")
+            event = EVENT_NOT_REPLACED
+        else:
+            entry.status = "skipped"
+            entry.skip_reason = reason
+            event = EVENT_SKIPPED
+        await db.commit()
+        await _rewrite_message(
+            chat,
+            entry,
+            approval_text(entry, hint=False) + "\n\n" + STALE_NOTE,
+            buttons=False,
+        )
+        if not answered:
+            await _say(chat, STALE_NOTE)
+        await self._log(db, entry, event, f"Пропущен: {reason}", "SKIPPED")
+
+    async def _reject(self, db, chat, entry: CommentLog) -> None:
+        entry.status = "rejected"
+        entry.bot_state = None
+        await db.commit()
+        outcome = "<b>Отклонено.</b>"
+        if _placeholder_hangs(entry):
+            outcome += " Заготовка осталась под постом."
+        await _rewrite_message(
+            chat,
+            entry,
+            approval_text(entry, hint=False) + "\n\n" + outcome,
+            buttons=False,
+        )
+        await self._log(db, entry, EVENT_REJECTED, "Комментарий отклонён", "SKIPPED")
+
+    async def _ask_input(self, db, chat, entry: CommentLog) -> None:
+        repo = TenantRepo(db, entry.user_id)
+        # ввод применяется к одной строке: прежнее «Изменить» отменяется
+        for other in await db.scalars(
+            repo.query(CommentLog).where(
+                CommentLog.bot_state == STATE_AWAITING_INPUT, CommentLog.id != entry.id
+            )
+        ):
+            other.bot_state = None
+        entry.bot_state = STATE_AWAITING_INPUT
+        await db.commit()
+        await _say(chat, ASK_INPUT)
+
+    # ------------------------------------------------------------------
+    # «Отправить»
+    # ------------------------------------------------------------------
+
+    async def _keep(self, db, chat, entry: CommentLog, reason: str) -> None:
+        """Не отправлено, но поправимо: кнопки остаются."""
+        await _rewrite_message(
+            chat,
+            entry,
+            approval_text(entry) + f"\n\n<b>Не отправлено:</b> {html.escape(reason)}",
+            buttons=True,
+        )
+
+    async def _publish(self, db, chat, entry: CommentLog, payload, telegram, resolve):
+        # Слой 15.4 тянет пул MTProto-клиентов: импорт здесь, а не наверху —
+        # web берёт из модуля только разбор кнопок, и пул в его процесс
+        # попадать не должен (test_40).
+        from app.services import outbound
+        from app.services.commenter_pipeline import (
+            EVENT_REPLACED,
+            EVENT_SEND_ERROR,
+            EVENT_SENT,
+            EVENT_SKIPPED,
+            Step,
+            _reason,
+        )
+
+        text = entry.comment_text or ""
+        reason = forbidden_content(text)
+        if not text.strip():
+            reason = "нет текста комментария"
+        if reason:
+            await self._keep(db, chat, entry, f"{reason}. Нажмите «Изменить».")
+            return Step()
+        loaded, problem = await self._load(db, entry)
+        if loaded is None:
+            await self._keep(db, chat, entry, problem)
+            return Step()
+        settings, channel = loaded
+        try:
+            client = await telegram.client_for(db, entry.user_id)
+        except Exception as exc:  # noqa: BLE001 — исход сообщается владельцу
+            await self._keep(db, chat, entry, f"нет связи с Telegram: {_reason(exc)}")
+            return Step()
+        if client is None:
+            await self._keep(db, chat, entry, "Telegram-аккаунт не подключён")
+            return Step()
+
+        placeholder = _placeholder_hangs(entry)
+        if placeholder:
+            result = await outbound.edit_comment(
+                db,
+                telegram,
+                client,
+                settings=settings,
+                entry=entry,
+                text=text,
+                alert=self.alert,
+            )
+        else:
+            spec = {"chat_id": entry.chat_id, "chat_target": channel.chat_target}
+            try:
+                entity = await resolve(client, spec)
+            except Exception as exc:  # noqa: BLE001 — исход сообщается владельцу
+                await self._keep(db, chat, entry, f"канал не открылся: {_reason(exc)}")
+                return Step()
+            result = await outbound.publish_comment(
+                db,
+                telegram,
+                client,
+                settings=settings,
+                entry=entry,
+                channel=entity,
+                text=text,
+                channel_username=channel.chat_username,
+                alert=self.alert,
+            )
+
+        if result.ok:
+            entry.bot_state = None
+            await db.commit()
+            outcome = (
+                "<b>Заготовка заменена.</b>" if placeholder else "<b>Отправлено.</b>"
+            )
+            if entry.comment_url:
+                outcome += (
+                    f' <a href="{html.escape(entry.comment_url)}">Комментарий</a>'
+                )
+            await _rewrite_message(
+                chat,
+                entry,
+                approval_text(entry, hint=False) + "\n\n" + outcome,
+                buttons=False,
+            )
+            if placeholder:
+                await self._log(db, entry, EVENT_REPLACED, "Заготовка заменена", "SENT")
+            else:
+                await self._log(
+                    db, entry, EVENT_SENT, "Комментарий опубликован", "SENT"
+                )
+            return Step()
+        if result.refusal == outbound.FLOOD_WAIT and result.retry_after:
+            # Telegram отклонил запрос — сообщение точно не ушло; повтор в срок
+            return Step(defer_until=result.retry_after, payload=payload)
+        if entry.status == "awaiting":
+            await self._keep(db, chat, entry, result.reason)
+        else:
+            await _rewrite_message(
+                chat,
+                entry,
+                approval_text(entry, hint=False)
+                + f"\n\n<b>Не отправлено:</b> {html.escape(result.reason)}",
+                buttons=False,
+            )
+        event = (
+            EVENT_SKIPPED
+            if result.refusal
+            in (outbound.QUOTA, outbound.FORBIDDEN_CONTENT, outbound.PAUSED)
+            else EVENT_SEND_ERROR
+        )
+        await self._log(db, entry, event, f"Не отправлен: {result.reason}", "ERROR")
+        return Step()
+
+    async def _load(self, db, entry: CommentLog):
+        repo = TenantRepo(db, entry.user_id)
+        if entry.monitor_id is None:
+            return None, "источник удалён"
+        source = (
+            await db.scalars(repo.query(Monitor).where(Monitor.id == entry.monitor_id))
+        ).first()
+        if source is None:
+            return None, "источник удалён"
+        if not source.is_active:
+            return None, "источник выключен — включите его и нажмите ещё раз"
+        channel = None
+        if entry.channel_id is not None:
+            channel = (
+                await db.scalars(
+                    repo.query(MonitorChannel).where(
+                        MonitorChannel.id == entry.channel_id
+                    )
+                )
+            ).first()
+        if channel is None:
+            return None, "канал удалён из источника"
+        settings = (
+            await db.scalars(
+                repo.query(CommenterSettings).where(
+                    CommenterSettings.monitor_id == source.id
+                )
+            )
+        ).first()
+        if settings is None:
+            return None, "у источника нет настроек Комментатора"
+        return (settings, channel), ""
+
+    # ------------------------------------------------------------------
+    # Ввод после «Изменить»
+    # ------------------------------------------------------------------
+
+    async def _apply_input(self, db, chat, entry: CommentLog, payload, llm_caller):
+        from app.services.commenter_pipeline import MAX_COMMENT_CHARS, AuthorFailure
+
+        raw = str(payload.get("text") or "").strip()
+        if not raw:
+            return
+        if raw.startswith("="):
+            text = raw[1:].strip()
+        else:
+            try:
+                text = await self._rewrite(db, entry, raw, llm_caller)
+            except AuthorFailure as failure:
+                await _say(
+                    chat,
+                    "Не получилось переписать: "
+                    f"{html.escape(failure.reason)}. Введите комментарий ещё раз "
+                    "или начните с «=», чтобы отправить текст дословно.",
+                )
+                return
+        reason = forbidden_content(text)
+        if not text:
+            reason = "пустой текст"
+        elif len(text) > MAX_COMMENT_CHARS:
+            reason = "текст длиннее сообщения Telegram"
+        if reason:
+            await _say(
+                chat,
+                f"Правка не принята: {html.escape(reason)}. Ссылки, @упоминания и "
+                "телефоны в комментарии запрещены. Введите комментарий ещё раз.",
+            )
+            return
+        entry.comment_text = text
+        entry.bot_state = None
+        await db.commit()
+        await notify_approval(db, entry)
+
+    async def _rewrite(self, db, entry: CommentLog, instruction: str, llm_caller):
+        """LLM переписывает черновик с учётом указания владельца."""
+        from app.services.commenter_pipeline import (
+            DEFAULT_WRITER_PROMPT,
+            PLATFORM_RULES,
+            AuthorFailure,
+            _ask,
+            _reason,
+            parse_draft,
+        )
+
+        repo = TenantRepo(db, entry.user_id)
+        integration = await _integration(db, entry.user_id)
+        if integration is None or not integration.openrouter_enabled:
+            raise AuthorFailure("обработка ИИ выключена на вкладке «Интеграции»")
+        secrets = integration_secrets(integration)
+        provider = active_provider(integration)
+        if not active_api_key(integration, secrets):
+            name = "Ollama" if provider == "ollama" else "OpenRouter"
+            raise AuthorFailure(f"нет ключа {name} на вкладке «Интеграции»")
+        settings = source = None
+        if entry.monitor_id is not None:
+            settings = (
+                await db.scalars(
+                    repo.query(CommenterSettings).where(
+                        CommenterSettings.monitor_id == entry.monitor_id
+                    )
+                )
+            ).first()
+            source = (
+                await db.scalars(
+                    repo.query(Monitor).where(Monitor.id == entry.monitor_id)
+                )
+            ).first()
+        head = ((settings.writer_prompt if settings else "") or "").strip()
+        model = ((settings.writer_model if settings else "") or "").strip()
+        caller = llm_caller or llm_caller_for(integration, secrets)
+        payload: dict[str, Any] = {
+            "model": model or active_model(integration),
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f"{head or DEFAULT_WRITER_PROMPT}\n\n"
+                    f"{PLATFORM_RULES}\n\n{REWRITE_CONTRACT}",
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "канал": entry.chat_title or "",
+                            "суть поста": entry.post_summary or "",
+                            "черновик": entry.comment_text or "",
+                            "указание владельца": instruction,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+        }
+        if provider == "openrouter":
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "comment",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"comment": {"type": "string"}},
+                        "required": ["comment"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+            payload["provider"] = {"require_parameters": True}
+        tokens = 0
+        guard = asyncio.timeout(self.author_timeout)
+        try:
+            async with guard:
+                answer, used = await _ask(caller, payload)
+            tokens = int(used or 0)
+            draft = parse_draft(answer, can_skip=False, tokens=tokens)
+        except AuthorFailure:
+            raise
+        except TimeoutError:
+            raise AuthorFailure(
+                f"модель не ответила за {self.author_timeout:g} с"
+            ) from None
+        except Exception as exc:  # noqa: BLE001 — сбой провайдера = сбой правки
+            raise AuthorFailure(f"сбой модели — {_reason(exc)}") from None
+        finally:
+            if tokens > 0:
+                entry.tokens = (entry.tokens or 0) + tokens
+                await _add_tokens(
+                    db,
+                    entry.user_id,
+                    tokens,
+                    now=_utcnow(),
+                    commit=False,
+                    source_public_id=source.public_id if source else "",
+                    chat_id=entry.chat_id,
+                    chat_title=entry.chat_title or "",
+                )
+                await db.commit()
+        return draft.comment

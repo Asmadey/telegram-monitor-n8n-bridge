@@ -488,6 +488,12 @@ class Integration(Base):
     auto_webhook_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True
     )
+    # Входящий webhook бота (15.9). Путь — случайный токен в URL, по нему
+    # web узнаёт тенанта (уникальный индекс); секрет заголовка
+    # `X-Telegram-Bot-Api-Secret-Token` — только зашифрованным. NULL у обоих
+    # — webhook не поставлен.
+    bot_webhook_path: Mapped[str | None] = mapped_column(String(64))
+    bot_webhook_secret_encrypted: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_now, onupdate=_now
     )
@@ -500,6 +506,10 @@ class Integration(Base):
     )
     cleanup_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     cleanup_last_run: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("uq_integrations_bot_webhook_path", "bot_webhook_path", unique=True),
+    )
 
 
 class Job(Base):
@@ -804,6 +814,11 @@ class CommentLog(Base):
         Integer, nullable=False, default=0, server_default="0"
     )
     error: Mapped[str | None] = mapped_column(Text)
+    # Бот подтверждения (15.9): id последнего сообщения с кнопками (его
+    # кнопки снимаются, когда приходит новый вариант или итог) и шаг
+    # диалога — `awaiting_input`, пока бот ждёт текст после «Изменить».
+    bot_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    bot_state: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_now
     )

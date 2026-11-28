@@ -27,8 +27,10 @@ pending-строки + RETURNING:
 
 import datetime
 import json
+import logging
+from collections.abc import Sequence
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 
 from app.models import Job
 
@@ -38,6 +40,23 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 
 HUNG_TIMEOUT = 600.0  # 10 минут (план 4.3): running дольше — зависла
+
+# Канал Postgres LISTEN/NOTIFY: web — другой процесс, будильник воркера
+# (`asyncio.Event`) ему не достать. Воркер слушает канал и будит быструю
+# дорожку; без уведомления задачу подберёт тик (страховка).
+JOBS_CHANNEL = "teleton_jobs"
+
+logger = logging.getLogger(__name__)
+
+Kinds = str | Sequence[str] | None
+
+
+def _kind_filter(kind: Kinds):
+    if kind is None:
+        return None
+    if isinstance(kind, str):
+        return Job.kind == kind
+    return Job.kind.in_(list(kind))
 
 
 def _utcnow() -> datetime.datetime:
@@ -58,9 +77,7 @@ async def enqueue_job(
     return job
 
 
-def claim_statement(
-    dialect_name: str, now: datetime.datetime, *, kind: str | None = None
-):
+def claim_statement(dialect_name: str, now: datetime.datetime, *, kind: Kinds = None):
     """Атомарный захват старейшей pending-задачи: один UPDATE.
 
     Возвращает id ровно одной строки ИЛИ ничего — конкурент, забравший
@@ -75,8 +92,9 @@ def claim_statement(
         Job.status == STATUS_PENDING,
         or_(Job.retry_after.is_(None), Job.retry_after <= now),
     ]
-    if kind is not None:
-        conditions.append(Job.kind == kind)
+    narrow = _kind_filter(kind)
+    if narrow is not None:
+        conditions.append(narrow)
     subquery = (
         select(Job.id).where(*conditions).order_by(Job.created_at, Job.id).limit(1)
     )
@@ -91,10 +109,10 @@ def claim_statement(
 
 
 async def claim_next_job(
-    db, *, now: datetime.datetime | None = None, kind: str | None = None
+    db, *, now: datetime.datetime | None = None, kind: Kinds = None
 ):
     """Забрать одну задачу из очереди (вызывает воркер) — или None.
-    `kind` — только этот вид (см. `claim_statement`)."""
+    `kind` — только этот вид или эти виды (см. `claim_statement`)."""
     now = now or _utcnow()
     result = await db.execute(claim_statement(db.bind.dialect.name, now, kind=kind))
     job_id = result.scalar_one_or_none()
@@ -104,7 +122,7 @@ async def claim_next_job(
     return await db.get(Job, job_id)
 
 
-async def next_due(db, *, kind: str) -> datetime.datetime | None:
+async def next_due(db, *, kind: Kinds) -> datetime.datetime | None:
     """Ближайший `retry_after` отложенных pending-задач вида — или None.
 
     По нему быстрая дорожка (15.8б) ставит себе будильник: отложенная
@@ -113,7 +131,7 @@ async def next_due(db, *, kind: str) -> datetime.datetime | None:
     due = await db.scalar(
         select(func.min(Job.retry_after)).where(
             Job.status == STATUS_PENDING,
-            Job.kind == kind,
+            _kind_filter(kind) if kind is not None else Job.kind.is_not(None),
             Job.retry_after.is_not(None),
         )
     )
@@ -122,6 +140,26 @@ async def next_due(db, *, kind: str) -> datetime.datetime | None:
         # SQLite отдаёт время без зоны, Postgres — с ней
         due = due.replace(tzinfo=datetime.timezone.utc)
     return due
+
+
+async def notify_workers(db, kind: str) -> None:
+    """Разбудить воркер: в очереди задача `kind` (web → worker, 15.9).
+
+    Только Postgres (NOTIFY доставляется при коммите); на SQLite будить
+    некого — там один процесс. Сбой уведомления задачу не отменяет: её
+    подберёт тик.
+    """
+    if db.bind.dialect.name != "postgresql":
+        return
+    try:
+        await db.execute(
+            text("SELECT pg_notify(:channel, :kind)"),
+            {"channel": JOBS_CHANNEL, "kind": kind},
+        )
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 — страховка — тик
+        await db.rollback()
+        logger.warning("уведомление воркеру не ушло: %s", type(exc).__name__)
 
 
 async def requeue_hung_jobs(

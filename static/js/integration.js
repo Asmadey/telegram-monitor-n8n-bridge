@@ -49,6 +49,7 @@ const tgBotToken = document.getElementById('tgBotToken');
 const toggleTgBotTokenVisibility = document.getElementById('toggleTgBotTokenVisibility');
 const clearTgBotTokenBtn = document.getElementById('clearTgBotTokenBtn');
 const tgBotTokenStatus = document.getElementById('tgBotTokenStatus');
+const tgWebhookStatus = document.getElementById('tgWebhookStatus');
 const tgSenderId = document.getElementById('tgSenderId');
 const tgForwardEnabled = document.getElementById('tgForwardEnabled');
 const saveTgForwardBtn = document.getElementById('saveTgForwardBtn');
@@ -647,6 +648,22 @@ toggleTgBotTokenVisibility.addEventListener('click', () => {
   toggleSecretVisibility(tgBotToken, toggleTgBotTokenVisibility, '/api/telegram-forward/reveal');
 });
 
+// Статус входящего webhook бота (15.9): по нему приходят нажатия кнопок
+// подтверждения. Не поставлен — причина словами (нет публичного адреса,
+// Telegram отказал), а не молчание: иначе кнопки «просто не работают».
+function showWebhookStatus(webhook, hasToken) {
+  if (!tgWebhookStatus) return;
+  const ok = Boolean(webhook && webhook.active);
+  const reason = (webhook && (webhook.error || webhook.reason)) || '';
+  tgWebhookStatus.textContent = !hasToken
+    ? ''
+    : ok
+      ? 'Webhook бота поставлен: кнопки подтверждения комментариев работают.'
+      : `Webhook бота не поставлен: ${reason}`;
+  tgWebhookStatus.classList.toggle('u-c-accent-green-deep', hasToken && ok);
+  tgWebhookStatus.classList.toggle('u-c-accent-orange', hasToken && !ok);
+}
+
 export async function loadTgForwardConfig() {
   try {
     const res = await apiGet('/api/telegram-forward');
@@ -656,6 +673,7 @@ export async function loadTgForwardConfig() {
     fillSecretField(tgBotToken, tgBotTokenStatus, {
       present: data.has_token, masked: data.bot_token_masked, noun: 'Токен'
     });
+    showWebhookStatus(data.webhook, Boolean(data.has_token));
   } catch (e) {
     console.error('Error loading Telegram forward config:', e);
   }
@@ -693,8 +711,11 @@ saveTgForwardBtn.addEventListener('click', async () => {
     saveTgForwardBtn.textContent = 'Сохранить настройки бота';
 
     if (res.ok) {
+      const data = await res.json();
       showToast('Настройки Telegram-бота сохранены');
-      loadTgForwardConfig();
+      await loadTgForwardConfig();
+      // отказ Telegram при постановке есть только в ответе сохранения
+      showWebhookStatus(data.webhook, Boolean(data.has_token));
     } else {
       const err = await res.json();
       showToast(err.detail || 'Ошибка сохранения', true);

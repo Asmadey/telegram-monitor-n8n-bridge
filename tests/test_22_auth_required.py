@@ -33,6 +33,11 @@ PUBLIC_EXACT |= {"/login", "/signup", "/password-reset"}
 # SPA уводит анонима на /login. Отдавать здесь 401 в ответ на переход по ссылке
 # значило бы показывать пользователю JSON вместо страницы входа.
 PUBLIC_EXACT |= {"/feed", "/channels", "/messages", "/integration", "/logs"}
+# Вход webhook бота (15.9) — его зовёт Telegram, а не браузер: сессии у него
+# нет и быть не может. Удостоверение — случайный путь на тенанта и секрет
+# заголовка X-Telegram-Bot-Api-Secret-Token (без них — 404), приём только от
+# telegram_sender_id; проверяет test_178.
+PUBLIC_PREFIXES |= {"/api/bot/webhook/"}
 
 
 def _is_public(path: str) -> bool:
