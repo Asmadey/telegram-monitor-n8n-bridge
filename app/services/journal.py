@@ -54,6 +54,7 @@ async def add_log(
     chat_title: str | None = None,
     messages_count: int = 0,
     timestamp: datetime.datetime | None = None,
+    scenario: str = "digest",
 ) -> LogEntry:
     """Записать событие в журнал тенанта; details затирается redact.
 
@@ -61,6 +62,9 @@ async def add_log(
     правилам, которые СЧИТАЮТ по времени журнала: окно повторов системной
     тревоги (13.3) иначе непроверяемо, потому что тест живёт в своём
     времени, а запись — в настоящем.
+
+    `scenario` — сценарий записи (`ACTION_KINDS`, 15.8): фильтр «Сценарий» на
+    вкладке «Логи». Всё, что писалось до Комментатора, — сводка.
     """
     entry = LogEntry(
         user_id=user_id,
@@ -71,6 +75,7 @@ async def add_log(
         chat_title=chat_title,
         messages_count=messages_count,
         timestamp=timestamp or datetime.datetime.now(datetime.timezone.utc),
+        scenario=scenario,
     )
     db.add(entry)
     await db.commit()

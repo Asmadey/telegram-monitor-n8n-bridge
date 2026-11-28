@@ -75,6 +75,7 @@ from app.services.channels import (
 )
 from app.services.cleanup import purge_older_than
 from app.services.commenter_listener import KIND_COMMENT_POST, CommenterListener
+from app.services.commenter_pipeline import CommenterPipeline
 from app.services.dedup import filter_new
 from app.services.dispatch import dispatch, store_avatar
 from app.services.findings import (
@@ -344,6 +345,8 @@ class Worker:
             sessionmaker=lambda: self._sessionmaker or get_sessionmaker(),
             resolve=self._resolve_channel,
         )
+        # Конвейер `comment_post` (15.8); зависимости — атрибуты, тест их подменяет.
+        self.commenter = CommenterPipeline()
 
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
@@ -537,17 +540,27 @@ class Worker:
                 raise LookupError("источник не найден у владельца задачи")
             await self.check_source(db, source)
         elif job.kind == KIND_COMMENT_POST:
-            # TODO(15.8): конвейер Комментатора (проверка → способ → автор →
-            # режим → отправка → comment_log). Пока — заглушка, которая
-            # НЕ трогает comment_log: строка-ключ «один комментарий на пост»
-            # заблокировала бы пост навсегда, и после включения конвейера
-            # его было бы не прокомментировать.
-            logger.info(
-                "конвейер Комментатора ещё не включён (15.8): пост %s источника %s "
-                "пропущен",
-                payload.get("post_id"),
-                payload.get("monitor_public_id"),
+            # Конвейер Комментатора (15.8). Задержка перед публикацией — не сон
+            # в тике, а отложенный запуск: шаг продолжения ложится в payload
+            # задачи ДО JobDeferred (обработчик откатывает сессию, а
+            # закоммиченное откат не трогает).
+            job_id = job.id
+            step = await self.commenter.run(
+                db,
+                job.user_id,
+                payload,
+                telegram=self.telegram,
+                resolve=self._resolve_channel,
+                llm_caller=senders.get("llm_caller"),
             )
+            if step.defer_until is not None:
+                stored = await db.get(Job, job_id)
+                if stored is not None:
+                    stored.payload_json = json.dumps(
+                        step.payload or payload, ensure_ascii=False
+                    )
+                    await db.commit()
+                raise JobDeferred(step.defer_until)
         else:
             raise ValueError(f"неизвестный вид задачи: {job.kind}")
 

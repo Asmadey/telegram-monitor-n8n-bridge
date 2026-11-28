@@ -617,22 +617,28 @@ async def test_a_reconnected_client_catches_up(db, db_engine, user):
 
 
 # --------------------------------------------------------------------------
-# Задача comment_post — заглушка до 15.8
+# Задача comment_post — дальше её ведёт конвейер 15.8
 # --------------------------------------------------------------------------
 
 
-async def test_the_comment_post_stub_finishes_without_touching_comment_log(
-    db, db_engine, user
-):
+async def test_the_comment_post_job_goes_into_the_pipeline(db, db_engine, user):
+    """До 15.8 здесь проверялась заглушка: задача выполняется, `comment_log`
+    не трогается. Заглушку заменил конвейер (тесты — test_176), и прежнее
+    утверждение стало бы ложным по замыслу: пост, попавший в конвейер, обязан
+    занять строку-ключ «один комментарий на пост». Здесь остаётся стык
+    слушателя и конвейера: задача слушателя выполняется и оставляет ровно
+    одну строку журнала (у тенанта без ключа модели — с понятной причиной),
+    а не падает на формате payload."""
     env = await _setup(db, db_engine, user)
     await _fire(env, user, _event(_msg(50)))
     done = await env.worker.run_jobs(db)
     assert done == 1
     job = (await _jobs(db))[0]
     assert job.status == "done", (job.status, job.error)
-    assert await _log_rows(db) == 0, (
-        "заглушка записала comment_log — пост заблокирован бы навсегда"
-    )
+    assert await _log_rows(db) == 1, "задача слушателя не дошла до журнала"
+    row = (await db.scalars(select(CommentLog))).one()
+    assert row.post_id == 50
+    assert row.status == "error" and row.error, (row.status, row.error)
 
 
 # --------------------------------------------------------------------------
