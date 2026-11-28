@@ -10,9 +10,11 @@ n8n и повторный расход токенов. Прочитаны зан
 
 from pathlib import Path
 
-JS = (
-    Path(__file__).resolve().parent.parent / "static" / "js" / "sources.js"
-).read_text(encoding="utf-8")
+JS_DIR = Path(__file__).resolve().parent.parent / "static" / "js"
+JS = (JS_DIR / "sources.js").read_text(encoding="utf-8")
+# Кнопки карточки строит `sourceActionsMarkup` в `render.js` (15.11): у
+# Комментатора «Разобрать заново» нет, и разметка исполняется в node test_180.
+RENDER = (JS_DIR / "render.js").read_text(encoding="utf-8")
 
 
 def _handler() -> str:
@@ -22,7 +24,9 @@ def _handler() -> str:
 
 
 def test_the_card_offers_to_reparse():
-    assert 'data-action="reparse"' in JS, "кнопки «Разобрать заново» на карточке нет"
+    assert 'data-action="reparse"' in RENDER, (
+        "кнопки «Разобрать заново» на карточке нет"
+    )
     assert "el.dataset.action === 'reparse'" in JS, "кнопка ни к чему не привязана"
 
 

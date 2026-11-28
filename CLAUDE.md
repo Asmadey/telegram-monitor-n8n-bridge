@@ -69,8 +69,8 @@ mypy app/                               # типы
   индекс), `security`, `api` (роутеры), `services`, `worker`. Postgres, схема —
   только Alembic (27 ревизий, head `0027`; актуальный head —
   `ls alembic/versions/ | tail -1`).
-- `static/` — SPA без сборки: `index.html` — ~860 строк разметки, логика в
-  **13 модулях** `static/js/` (~3500 строк). Инлайновых обработчиков нет: их
+- `static/` — SPA без сборки: `index.html` — ~980 строк разметки, логика в
+  **13 модулях** `static/js/` (~4500 строк). Инлайновых обработчиков нет: их
   запрещает CSP (`script-src 'self'`), задача 9.8.
 - **Два процесса из одного образа** (`Procfile`): `web` — `uvicorn app.main:app`,
   `worker` — `python -m app.worker`. Долгоживущие Telethon-клиенты **только у

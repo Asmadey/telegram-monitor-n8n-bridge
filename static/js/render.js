@@ -285,6 +285,276 @@ export function linkifyDetails(details, links) {
     : html`<a href="${part.url}" target="_blank" rel="noopener noreferrer" title="${LINK_TITLES[part.kind] || 'Открыть'}">${part.url}</a>`)).join('');
 }
 
+// --------------------------------------------------------------------------
+// Комментатор (15.11): поля источника, строка канала, журнал, карточка
+// --------------------------------------------------------------------------
+//
+// Чистые функции без DOM: их исполняет node в test_180. Поиск подстроки по
+// исходнику подтверждал бы, что текст где-то написан, а не что человек его
+// увидит в нужном состоянии формы (урок 13.7).
+
+const MODE_LABELS = { auto: 'Авто', approve: 'С подтверждением' };
+const COMMENT_KIND_LABELS = { comment: 'комментарий', reply: 'ответ' };
+const COMMENT_STATUS_LABELS = {
+  skipped: 'пропущен',
+  awaiting: 'ждёт подтверждения',
+  sent: 'отправлен',
+  replaced: 'заменён',
+  not_replaced: 'не заменён',
+  rejected: 'отклонён',
+  error: 'ошибка',
+};
+// Классы — целыми именами (test_138): по склейке свип не видит, кто их носит.
+const COMMENT_STATUS_TONES = {
+  skipped: 'u-c-mute',
+  awaiting: 'u-c-accent-orange',
+  sent: 'u-c-accent-green-deep',
+  replaced: 'u-c-accent-green-deep',
+  not_replaced: 'u-c-accent-red',
+  rejected: 'u-c-mute',
+  error: 'u-c-accent-red',
+};
+
+const TEXTAREA_CLS = 'u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-lh-1_5 u-rs-vertical';
+
+// Поле с ✏️: показывает текущий текст (или умолчание) только для чтения,
+// карандаш снимает `readonly`, сохраняется вместе с формой. Умолчание —
+// текстом поля, а не плейсхолдером: серую подсказку человек не прочтёт как
+// «вот что действует сейчас».
+function pencilField(name, label, value, hint, rows) {
+  return html`
+    <div class="form-group">
+      <div class="u-d-flex u-items-center u-gap-sm u-mb-xs">
+        <span class="u-fs-caption u-fw-500 u-c-ink">${label}</span>
+        <button class="btn btn-secondary btn-icon-sm" type="button" data-unlock="${name}" title="Изменить текст">✏️</button>
+      </div>
+      <textarea data-cf="${name}" rows="${rows}" readonly class="${TEXTAREA_CLS}">${value}</textarea>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">${hint}</p>
+    </div>
+  `;
+}
+
+function switchField(name, label, on, off, caption) {
+  return html`
+    <div class="form-group">
+      <div class="u-d-flex u-items-center u-gap-sm">
+        <label class="switch u-mb-0">
+          <input type="checkbox" data-cf="${name}" ${on ? 'checked' : ''} ${off ? 'disabled' : ''}>
+          <span class="slider"></span>
+        </label>
+        <span class="u-fs-caption u-fw-500 u-c-ink">${label}</span>
+      </div>
+      ${caption ? raw(html`<p class="u-fs-caption u-c-body-mid u-mt-xs">${caption}</p>`) : ''}
+    </div>
+  `;
+}
+
+function numberOr(value, fallback) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+// Поля Комментатора — для формы создания (`settings` = null) и для окна
+// источника. `scope` различает id списка моделей: форма и окно могут быть в
+// документе одновременно.
+export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
+  const s = settings || {};
+  const d = defaults || {};
+  const hints = d.hints || {};
+  const can = d.availability || {};
+  const approveOk = Boolean(can.approve && can.approve.ok);
+  const precheckOk = Boolean(can.precheck && can.precheck.ok);
+  // Без бота по умолчанию — «Авто»: выбранный недоступный режим не сохранить.
+  // Сохранённое «С подтверждением» остаётся выбранным и доступным: молча
+  // переключить его на «Авто» значит начать публиковать без спроса.
+  const mode = s.mode || (approveOk ? 'approve' : 'auto');
+  const approveOff = !approveOk && mode !== 'approve';
+  const precheckOn = Boolean(s.precheck_enabled);
+  const categories = typeof s.skip_categories === 'string'
+    ? s.skip_categories
+    : (d.skip_categories || '');
+  const listId = `cf-${scope}-models`;
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Режим</span>
+      <div class="u-d-flex u-items-center u-gap-lg u-mt-xs u-wrap-wrap">
+        <label class="u-d-flex u-items-center u-gap-xs u-mb-0">
+          <input type="radio" name="cf-${scope}-mode" data-cf="mode" value="auto" ${mode === 'auto' ? 'checked' : ''}>
+          Авто
+        </label>
+        <label class="u-d-flex u-items-center u-gap-xs u-mb-0">
+          <input type="radio" name="cf-${scope}-mode" data-cf="mode" value="approve" ${mode === 'approve' ? 'checked' : ''} ${approveOff ? 'disabled' : ''}>
+          С подтверждением
+        </label>
+      </div>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">Авто — комментарий уходит сам. С подтверждением — бот присылает текст с кнопками, и он уходит только после «Отправить».</p>
+      ${approveOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.approve && can.approve.hint) || ''}</p>`)}
+    </div>
+    ${raw(switchField('precheck_enabled', 'Предварительная проверка', precheckOn, !precheckOk && !precheckOn,
+      'Перед тем как писать, модель относит пост к одной из категорий ниже. Пост из категории пропуска остаётся без комментария.'))}
+    ${precheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0">${(can.precheck && can.precheck.hint) || ''}</p>`)}
+    ${raw(pencilField('skip_categories', 'Категории пропуска', categories, hints.skip_categories || '', 4))}
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Модель автора</span>
+      <input type="text" data-cf="writer_model" list="${listId}" value="${s.writer_model || ''}" placeholder="Пусто — модель кабинета" spellcheck="false" class="u-mt-xs">
+      <datalist id="${listId}" data-models></datalist>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">${hints.writer_model || 'Пусто — модель кабинета.'} Список — модели активного провайдера, начните вводить для поиска; ID можно вписать вручную.</p>
+    </div>
+    ${raw(pencilField('writer_prompt', 'Промпт автора', s.writer_prompt || d.writer_prompt || '', hints.writer_prompt || '', 6))}
+    <div class="form-row">
+      <div class="form-group">
+        <span class="u-fs-caption u-fw-500 u-c-ink">Суточный лимит</span>
+        <input type="number" data-cf="daily_limit" min="1" step="1" value="${numberOr(s.daily_limit, numberOr(d.daily_limit, 20))}" class="u-mt-xs">
+        <p class="u-fs-caption u-c-mute u-mt-xs">${hints.daily_limit || ''}</p>
+      </div>
+      <div class="form-group">
+        <span class="u-fs-caption u-fw-500 u-c-ink">Задержка, секунд</span>
+        <div class="u-d-flex u-items-center u-gap-sm u-mt-xs">
+          <label class="u-d-flex u-items-center u-gap-xs u-mb-0">от <input type="number" data-cf="delay_min_seconds" min="0" step="1" value="${numberOr(s.delay_min_seconds, numberOr(d.delay_min_seconds, 2))}"></label>
+          <label class="u-d-flex u-items-center u-gap-xs u-mb-0">до <input type="number" data-cf="delay_max_seconds" min="0" step="1" value="${numberOr(s.delay_max_seconds, numberOr(d.delay_max_seconds, 8))}"></label>
+        </div>
+        <p class="u-fs-caption u-c-body-mid u-mt-xs">${hints.delay || ''}</p>
+      </div>
+    </div>
+    ${raw(switchField('replies_enabled', 'Отвечать на ответы', Boolean(s.replies_enabled), false, ''))}
+    ${raw(pencilField('replies_prompt', 'Промпт ответов', s.replies_prompt || d.replies_prompt || '', hints.replies_prompt || '', 4))}
+  `;
+}
+
+// Состояние канала Комментатора словами. Канал включает только проверка
+// (15.6), поэтому причина видна текстом строки, а не одной всплывающей
+// подсказкой у точки: «почему канал выключен» — первый вопрос человека.
+export function commenterCheckText(channel) {
+  const c = channel || {};
+  if (c.is_active) return 'Проверка пройдена — канал включён';
+  if (!c.check_status) return 'Ждёт проверки — до неё канал выключен';
+  if (c.check_status === 'ok') return 'Проверка пройдена, канал выключен';
+  return `Канал выключен: ${checkBadge(c).title}`;
+}
+
+// Строка канала Комментатора: у него нет лимита, промпта извлечения и
+// потолка токенов — есть способ публикации и текст заготовки.
+export function commenterChannelRowMarkup(channel) {
+  const name = channel.chat_title || channel.chat_target;
+  const link = checkBadge(channel);
+  const way = channel.publish_way === 'placeholder' ? 'placeholder' : 'ready';
+  return html`
+    <div class="card channel-row" data-channel-row="${channel.channel_id}">
+      <div class="channel-row-head">
+        <span class="check-dot ${link.cls}" title="${link.title}">${link.mark}</span>
+        <b class="channel-row-name" title="${channel.chat_target}">${name}</b>
+        <span class="channel-row-actions">
+          <button class="btn btn-danger btn-icon-sm" type="button" data-action="remove-channel" data-channel-id="${channel.channel_id}" title="Убрать канал из источника">🗑</button>
+        </span>
+        <span class="channel-row-confirm" hidden>
+          <span class="channel-row-ask">Удалить канал «${name}»?</span>
+          <button class="btn btn-danger btn-sm" type="button" data-action="confirm-remove-channel" data-channel-id="${channel.channel_id}">Да</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-action="cancel-remove-channel">Нет</button>
+        </span>
+      </div>
+      <div class="u-fs-caption u-c-body-mid u-mt-xs" data-check-text>${commenterCheckText(channel)}</div>
+      <div class="channel-row-edit">
+        <div class="channel-row-fields">
+          <label class="channel-row-field">Способ публикации
+            <select data-publish-way>
+              <option value="ready" ${way === 'ready' ? 'selected' : ''}>Сразу готовый</option>
+              <option value="placeholder" ${way === 'placeholder' ? 'selected' : ''}>Заготовка → правка</option>
+            </select>
+          </label>
+        </div>
+        <label class="channel-row-field u-mt-sm">Текст заготовки — обязателен для «Заготовка → правка»</label>
+        <textarea data-placeholder-text rows="2" placeholder="Короткая реплика: встаёт первой, пока пишется настоящий комментарий">${channel.placeholder_text || ''}</textarea>
+      </div>
+    </div>
+  `;
+}
+
+// Ссылка кликабельна, только если ведёт в Telegram: адрес пишет воркер, но
+// журнал читает и n8n, и строка, пришедшая не из t.me, ссылкой не станет.
+function telegramUrl(url) {
+  return typeof url === 'string' && url.startsWith('https://t.me/') ? url : '';
+}
+
+function formatDateTime(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
+}
+
+function formatSeconds(ms) {
+  return `${(ms / 1000).toFixed(1).replace('.', ',')} с`;
+}
+
+// Строка журнала Комментатора в окне источника.
+export function commentLogRowMarkup(entry) {
+  const e = entry || {};
+  const status = COMMENT_STATUS_LABELS[e.status] || e.status || '';
+  const tone = COMMENT_STATUS_TONES[e.status] || 'u-c-body';
+  const postUrl = telegramUrl(e.post_url);
+  const commentUrl = telegramUrl(e.comment_url);
+  const verdict = e.precheck_verdict
+    ? `${e.precheck_verdict}${Number.isFinite(e.precheck_probability) ? ` (${Math.round(e.precheck_probability * 100)}%)` : ''}`
+    : '';
+  const line = (label, value, extra = '') => (value
+    ? raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word ${extra}"><span class="u-c-mute">${label}:</span> ${value}</div>`)
+    : '');
+  return html`
+    <div class="card channel-row" data-log-row="${e.id}">
+      <div class="channel-row-head u-wrap-wrap">
+        <b class="u-fs-caption ${tone}">${status}</b>
+        <span class="u-fs-caption u-c-body-mid">${COMMENT_KIND_LABELS[e.kind] || e.kind || ''} · ${MODE_LABELS[e.mode] || e.mode || ''}</span>
+        <b class="channel-row-name">${e.chat_title || ''}</b>
+        <span class="u-fs-caption u-c-mute" title="Дата и время поста">${formatDateTime(e.post_date || e.created_at)}</span>
+      </div>
+      ${line('Суть поста', e.post_summary)}
+      ${line('Проверка', verdict)}
+      ${line('Причина пропуска', e.skip_reason)}
+      ${line('Заготовка', e.placeholder_text)}
+      ${line('Текст', e.comment_text)}
+      ${line('Ошибка', e.error, 'u-c-accent-red')}
+      <div class="u-d-flex u-items-center u-gap-md u-mt-xs u-fs-caption u-wrap-wrap">
+        ${postUrl ? raw(html`<a href="${postUrl}" target="_blank" rel="noopener noreferrer">Открыть пост</a>`) : ''}
+        ${commentUrl ? raw(html`<a href="${commentUrl}" target="_blank" rel="noopener noreferrer">Комментарий</a>`) : ''}
+        ${Number.isFinite(e.latency_ms) ? raw(html`<span class="u-c-mute" title="От поста до комментария">Задержка ${formatSeconds(e.latency_ms)}</span>`) : ''}
+      </div>
+    </div>
+  `;
+}
+
+// Кнопки карточки источника. У Комментатора нет «Запустить» и «Разобрать
+// заново»: он работает от новых постов, ручного прогона у него нет (сервер
+// отвечает 400), и кнопка, которая всегда отказывает, — ложное обещание.
+export function sourceActionsMarkup(s) {
+  const digest = (s.action_kind || 'digest') === 'digest';
+  return html`
+    <label class="switch" title="Включить / приостановить источник">
+      <input type="checkbox" ${s.is_active ? 'checked' : ''} data-action="toggle" data-source-id="${s.public_id}">
+      <span class="slider"></span>
+    </label>
+    ${digest ? raw(html`<button class="btn btn-primary btn-sm" data-action="run" data-source-id="${s.public_id}" title="Запустить прогон сейчас">⚡ Запустить</button>`) : ''}
+    <button class="btn btn-secondary btn-sm" data-action="check" data-source-id="${s.public_id}" title="Проверить, что каждый канал открывается и подходит источнику">🩺 Проверить</button>
+    ${digest ? raw(html`<button class="btn btn-secondary btn-sm" data-action="reparse" data-source-id="${s.public_id}" title="Забыть прочитанное и разобрать посты из окна каналов заново">↺ Разобрать заново</button>`) : ''}
+    <button class="btn btn-secondary btn-icon-sm" data-action="edit" data-source-id="${s.public_id}" title="Каналы и настройки">✎</button>
+    <button class="btn btn-danger btn-icon-sm" data-action="delete" data-source-id="${s.public_id}" title="Удалить источник">🗑</button>
+  `;
+}
+
+// Состояние Комментатора на карточке — вместо интервала и обратного отсчёта.
+// `now` — параметр, как у formatNextRun: иначе паузу не проверить, не
+// подменяя часы всему процессу.
+export function commenterStatusText(source, now = new Date()) {
+  const c = (source && source.commenter) || {};
+  const mode = MODE_LABELS[c.mode] || c.mode || MODE_LABELS.approve;
+  if (source && !source.is_active) return `${mode} · выключен`;
+  const until = c.paused_until ? new Date(c.paused_until) : null;
+  if (until && !Number.isNaN(until.getTime()) && until > now) {
+    return `${mode} · на паузе до ${formatDateTime(until)}`;
+  }
+  return `${mode} · работает от новых постов`;
+}
+
 export function openModalAnimated(modalEl) {
   if (!modalEl) return;
   modalEl.classList.add('active');

@@ -16,15 +16,33 @@ import json
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 
 from app.db import TenantRepo, deleted_count
 from app.deps import get_tenant_repo, require_user
-from app.models import Job, Monitor, MonitorChannel, SentMessage
+from app.models import (
+    COMMENT_STATUSES,
+    DEFAULT_SKIP_CATEGORIES,
+    CommenterSettings,
+    CommentLog,
+    Integration,
+    Job,
+    Monitor,
+    MonitorChannel,
+    SentMessage,
+)
 from app.services.channels import CHECK_OK, normalize_channel_target
+from app.services.commenter_prompts import DEFAULT_REPLY_PROMPT, DEFAULT_WRITER_PROMPT
 from app.services.content_guard import forbidden_content
+from app.services.decisions import (
+    MAX_CATEGORY_LEN,
+    MAX_SKIP_CATEGORIES,
+    NORMAL_CATEGORY,
+    parse_skip_categories,
+)
+from app.services.integrations import integration_secrets
 from app.services.jobs import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING
 from app.services.journal import add_log
 from app.services.stopwords import MAX_STOP_WORDS, parse_stop_words
@@ -53,11 +71,88 @@ KIND_DIGEST = "digest"
 KIND_COMMENTER = "commenter"
 # Заготовка уходит в Telegram сообщением: длиннее его потолка не отправить.
 MAX_PLACEHOLDER_CHARS = 4096
+# Счётчики настроек хранятся в Integer: больше не сохранить. Это потолок
+# хранения, а не продукта — у суточного лимита потолка нет (решение владельца).
+MAX_INT = 2_147_483_647
+# Журнал в окне источника — последние сто строк (решение владельца): больше
+# в окне не прочитать, а без потолка параметр вытащил бы всю историю разом.
+JOURNAL_LIMIT = 100
+
+# Умолчания настроек Комментатора. Совпадают с умолчаниями колонок
+# `commenter_settings`: строка создаётся вместе с источником, и до flush у
+# объекта SQLAlchemy этих значений ещё нет.
+COMMENTER_DEFAULTS: dict[str, Any] = {
+    "mode": "approve",
+    "precheck_enabled": False,
+    "skip_categories": DEFAULT_SKIP_CATEGORIES,
+    "writer_model": None,
+    "writer_prompt": "",
+    "daily_limit": 20,
+    "delay_min_seconds": 2,
+    "delay_max_seconds": 8,
+    "replies_enabled": False,
+    "replies_prompt": "",
+}
+
+# Тексты под полями формы (15.11). Живут здесь, а не в скрипте: одна точка
+# правды с умолчаниями, и смысл подсказки правится рядом с тем, что она
+# объясняет.
+HINT_SKIP_CATEGORIES = (
+    "Одна строка — одна причина пропустить пост. Пишите коротко, как заголовок: "
+    f"модель выбирает подходящую строку. Категорию «{NORMAL_CATEGORY}» система "
+    "добавляет сама. Название выбранной категории попадает в журнал."
+)
+HINT_WRITER_PROMPT = (
+    "Как писать комментарий: тон, длина, о чём говорить и чего избегать. Здесь "
+    "же — всё про тему канала: отдельной подсказки о канале нет. Показан шаблон "
+    "платформы; пусто — действует он. Запреты ссылок, @упоминаний и телефонов и "
+    "формат ответа модели система добавляет сама — писать их не нужно."
+)
+HINT_REPLIES_PROMPT = (
+    "Как отвечать человеку, который ответил на наш комментарий. Отвечаем только "
+    "на прямой ответ нам: одному человеку — один раз, в ветке — не больше трёх "
+    "наших сообщений, в общий суточный лимит. Показан шаблон платформы; пусто — "
+    "действует он. Запреты ссылок, @упоминаний и телефонов и формат ответа "
+    "система добавляет сама."
+)
+HINT_DAILY_LIMIT = "больше 20–30 в сутки повышает риск ограничений от Telegram"
+HINT_DELAY = (
+    "Пауза перед публикацией — случайная, в этих пределах. Действует и на "
+    "заготовку, и на комментарий; 0 — без паузы."
+)
+HINT_MODEL = "Пусто — модель кабинета (вкладка «Интеграция»)."
+HINT_NO_BOT = (
+    "Подключите бота на странице «Интеграция»: нужен токен бота и ваш личный "
+    "ID получателя — кнопки подтверждения работают только в личном чате."
+)
+HINT_NO_OPENROUTER = (
+    "Нужен ключ OpenRouter на странице «Интеграция»: проверку делает OpenRouter "
+    "Decisions, даже если тексты пишет Ollama."
+)
+
+
+class CommenterFields(BaseModel):
+    """Настройки Комментатора; None — «поле не прислали, не трогать»."""
+
+    mode: Literal["approve", "auto"] | None = None
+    precheck_enabled: bool | None = None
+    skip_categories: str | None = None
+    # пусто — модель кабинета
+    writer_model: str | None = Field(default=None, max_length=255)
+    writer_prompt: str | None = None
+    daily_limit: int | None = Field(default=None, ge=1, le=MAX_INT)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=MAX_INT)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=MAX_INT)
+    replies_enabled: bool | None = None
+    replies_prompt: str | None = None
 
 
 class SourceCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     action_kind: Literal["digest", "commenter"] = "digest"
+    # Начальные настройки Комментатора — в том же запросе (15.11): отказ
+    # второго запроса оставил бы созданный источник с умолчаниями.
+    commenter: CommenterFields | None = None
     interval_minutes: int = Field(default=60, ge=5, le=10080)
     answer_prompt: str = ""
     assembly_mode: Literal["prompt", "template"] = "prompt"
@@ -163,6 +258,153 @@ def _check_stop_words(text: str | None) -> str:
     return value
 
 
+# --------------------------------------------------------------------------
+# Настройки Комментатора (15.11)
+# --------------------------------------------------------------------------
+
+
+async def _cabinet_can(repo: TenantRepo) -> dict[str, dict[str, Any]]:
+    """Что кабинет умеет сейчас: подтверждение через бота и проверку поста.
+
+    Те же условия, что у исполнителей: бот подтверждения пишет только в
+    личный чат (`commenter_bot.bot_chat` — положительный id получателя), а
+    проверку делает OpenRouter Decisions, даже если тексты пишет Ollama.
+    """
+    row = (await repo.db.scalars(repo.query(Integration))).first()
+    secrets = integration_secrets(row) if row is not None else {}
+    sender = ((row.telegram_sender_id if row else "") or "").strip()
+    approve = bool(secrets.get("telegram_bot_token")) and (
+        sender.isdigit() and int(sender) > 0
+    )
+    precheck = bool(secrets.get("openrouter_api_key"))
+    return {
+        "approve": {"ok": approve, "hint": "" if approve else HINT_NO_BOT},
+        "precheck": {"ok": precheck, "hint": "" if precheck else HINT_NO_OPENROUTER},
+    }
+
+
+def _commenter_card(settings: CommenterSettings | None) -> dict[str, Any]:
+    """Настройки для клиента. Строки нет (источник создан API до 15.11) —
+    умолчания: ровно с ними конвейер и работал бы, будь строка создана."""
+    if settings is None:
+        return {**COMMENTER_DEFAULTS, "paused_until": None, "pause_reason": None}
+    card = {name: getattr(settings, name) for name in COMMENTER_DEFAULTS}
+    card["paused_until"] = settings.paused_until
+    card["pause_reason"] = settings.pause_reason
+    return card
+
+
+def _check_categories(text: str) -> str:
+    """Категории пропуска — тем же разбором, что и у проверки поста.
+
+    Лишнее не обрезается молча, как это делает разбор у самой проверки:
+    человек решил бы, что 21-я категория работает.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        name = " ".join(line.split())
+        if not name or name.casefold() in seen:
+            continue
+        if len(name) > MAX_CATEGORY_LEN:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Категория длиннее {MAX_CATEGORY_LEN} символов: пишите "
+                f"коротко, как заголовок — «{name[:40]}…»",
+            )
+        seen.add(name.casefold())
+        names.append(name)
+    if len(names) > MAX_SKIP_CATEGORIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Категорий пропуска больше {MAX_SKIP_CATEGORIES}: каждая едет "
+            "в запросе с каждым постом, а длинный список ухудшает выбор",
+        )
+    return "\n".join(parse_skip_categories(text))
+
+
+def _own_prompt(text: str, default: str, what: str) -> str:
+    """Промпт Комментатора: потолок — как у промптов сводки; текст, равный
+    шаблону платформы, хранится пустым — тогда правка шаблона доходит и до
+    этого источника, а не застывает копией."""
+    value = _check_prompt(text, what)
+    return "" if value == default.strip() else value
+
+
+def _apply_commenter(
+    settings: CommenterSettings,
+    req: CommenterFields,
+    can: dict[str, dict[str, Any]],
+    *,
+    creating: bool,
+) -> None:
+    """Проверить присланные поля и записать их в строку настроек.
+
+    Сначала всё проверяется, потом пишется: отказ на середине не должен
+    оставить половину правки в объекте сессии.
+
+    Режим и проверка поста сверяются с кабинетом, только когда их ВКЛЮЧАЮТ:
+    сохранённое «С подтверждением» у кабинета, где бот потом отключили, не
+    мешает поправить лимит — и не превращается молча в «Авто», то есть в
+    публикацию без спроса.
+    """
+    if req.mode == "approve" and (creating or settings.mode != "approve"):
+        if not can["approve"]["ok"]:
+            raise HTTPException(status_code=400, detail=HINT_NO_BOT)
+    if req.precheck_enabled and (creating or not settings.precheck_enabled):
+        if not can["precheck"]["ok"]:
+            raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
+    values: dict[str, Any] = {}
+    if req.mode is not None:
+        values["mode"] = req.mode
+    if req.precheck_enabled is not None:
+        values["precheck_enabled"] = req.precheck_enabled
+    if req.skip_categories is not None:
+        values["skip_categories"] = _check_categories(req.skip_categories)
+    if req.writer_model is not None:
+        values["writer_model"] = req.writer_model.strip() or None
+    if req.writer_prompt is not None:
+        values["writer_prompt"] = _own_prompt(
+            req.writer_prompt, DEFAULT_WRITER_PROMPT, "Промпт автора"
+        )
+    if req.replies_prompt is not None:
+        values["replies_prompt"] = _own_prompt(
+            req.replies_prompt, DEFAULT_REPLY_PROMPT, "Промпт ответов"
+        )
+    for name in ("daily_limit", "replies_enabled"):
+        if getattr(req, name) is not None:
+            values[name] = getattr(req, name)
+    low = req.delay_min_seconds
+    high = req.delay_max_seconds
+    low = settings.delay_min_seconds if low is None else low
+    high = settings.delay_max_seconds if high is None else high
+    if low > high:
+        # сравнение — с итогом правки: присланное «от» против СОХРАНЁННОГО «до»
+        raise HTTPException(
+            status_code=400,
+            detail=f"Задержка «от» ({low} с) больше, чем «до» ({high} с)",
+        )
+    values["delay_min_seconds"], values["delay_max_seconds"] = low, high
+    for name, value in values.items():
+        setattr(settings, name, value)
+
+
+def _new_settings(repo: TenantRepo) -> CommenterSettings:
+    # Умолчания — явно: до flush у объекта SQLAlchemy их ещё нет, а проверка
+    # задержки сравнивает с сохранёнными значениями.
+    return CommenterSettings(user_id=repo.user_id, **COMMENTER_DEFAULTS)
+
+
+async def _settings_of(repo: TenantRepo, source_id: int) -> CommenterSettings | None:
+    return (
+        await repo.db.scalars(
+            repo.query(CommenterSettings).where(
+                CommenterSettings.monitor_id == source_id
+            )
+        )
+    ).first()
+
+
 def _channel_card(channel: MonitorChannel, sent_count: int = 0) -> dict[str, Any]:
     return {
         "channel_id": channel.id,
@@ -190,7 +432,10 @@ def _channel_card(channel: MonitorChannel, sent_count: int = 0) -> dict[str, Any
 
 
 def _source_card(
-    source: Monitor, channels: list[MonitorChannel], counts: dict[int, int]
+    source: Monitor,
+    channels: list[MonitorChannel],
+    counts: dict[int, int],
+    settings: CommenterSettings | None = None,
 ) -> dict[str, Any]:
     return {
         "public_id": source.public_id,
@@ -206,6 +451,11 @@ def _source_card(
         "last_run_at": source.last_run_at,
         "last_outcome": source.last_outcome,
         "created_at": source.created_at,
+        # Настройки — только у Комментатора: у Сводки их нет, и пустой объект
+        # выглядел бы настройками, которые где-то действуют (15.11).
+        "commenter": (
+            _commenter_card(settings) if source.action_kind == KIND_COMMENTER else None
+        ),
         "channels": [
             _channel_card(c, counts.get(c.chat_id or 0, 0))
             for c in sorted(channels, key=lambda c: (c.position, c.id))
@@ -259,8 +509,15 @@ async def list_sources(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
     by_source: dict[int, list[MonitorChannel]] = {}
     for channel in channels:
         by_source.setdefault(channel.monitor_id, []).append(channel)
+    settings = {
+        row.monitor_id: row
+        for row in await repo.db.scalars(repo.query(CommenterSettings))
+    }
     return {
-        "sources": [_source_card(s, by_source.get(s.id, []), counts) for s in sources]
+        "sources": [
+            _source_card(s, by_source.get(s.id, []), counts, settings.get(s.id))
+            for s in sources
+        ]
     }
 
 
@@ -268,6 +525,21 @@ async def list_sources(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
 async def create_source(
     req: SourceCreate, repo: TenantRepo = Depends(get_tenant_repo)
 ) -> dict:
+    settings: CommenterSettings | None = None
+    if req.action_kind == KIND_COMMENTER:
+        # Проверка — ДО записи: отвергнутые настройки не оставляют источника.
+        settings = _new_settings(repo)
+        _apply_commenter(
+            settings,
+            req.commenter or CommenterFields(),
+            await _cabinet_can(repo),
+            creating=True,
+        )
+    elif req.commenter is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Настройки Комментатора есть только у Комментатора",
+        )
     source = Monitor(
         public_id=uuid.uuid4().hex[:8],
         user_id=repo.user_id,
@@ -281,8 +553,16 @@ async def create_source(
         is_active=req.is_active,
     )
     repo.db.add(source)
+    if settings is not None:
+        # Источник и его настройки — одной транзакцией: Комментатор без строки
+        # настроек конвейер не обслуживает вовсе.
+        await repo.db.flush()
+        settings.monitor_id = source.id
+        repo.db.add(settings)
     await repo.db.commit()
     await repo.db.refresh(source)
+    if settings is not None:
+        await repo.db.refresh(settings)
     await add_log(
         repo.db,
         repo.user_id,
@@ -291,7 +571,7 @@ async def create_source(
         "SUCCESS",
         chat_title=source.title,
     )
-    return _source_card(source, [], {})
+    return _source_card(source, [], {}, settings)
 
 
 @router.patch("/api/sources/{public_id}")
@@ -319,9 +599,103 @@ async def update_source(
     if req.is_active is not None:
         source.is_active = req.is_active
     await repo.db.commit()
+    return await _full_card(repo, source)
+
+
+async def _full_card(repo: TenantRepo, source: Monitor) -> dict[str, Any]:
     channels = await _channels_of(repo, source.id)
     counts = await _sent_counts(repo, [c.chat_id for c in channels if c.chat_id])
-    return _source_card(source, channels, counts)
+    return _source_card(source, channels, counts, await _settings_of(repo, source.id))
+
+
+@router.patch("/api/sources/{public_id}/commenter")
+async def update_commenter(
+    public_id: str, req: CommenterFields, repo: TenantRepo = Depends(get_tenant_repo)
+) -> dict:
+    """Правка настроек Комментатора. Название и стоп-слова — общие поля
+    источника и правятся `PATCH /api/sources/{id}`."""
+    source = await _get_or_404(repo, public_id)  # чужой → 404, не 403
+    if source.action_kind != KIND_COMMENTER:
+        raise HTTPException(
+            status_code=400,
+            detail="Настройки Комментатора есть только у Комментатора",
+        )
+    settings = await _settings_of(repo, source.id)
+    creating = settings is None
+    if settings is None:
+        # Источник создан API до 15.11 и строки не имеет: правка её заводит.
+        settings = _new_settings(repo)
+        settings.monitor_id = source.id
+    _apply_commenter(settings, req, await _cabinet_can(repo), creating=False)
+    if creating:
+        repo.db.add(settings)
+    await repo.db.commit()
+    return await _full_card(repo, source)
+
+
+@router.get("/api/sources/{public_id}/comments")
+async def commenter_journal(
+    public_id: str,
+    repo: TenantRepo = Depends(get_tenant_repo),
+    status: str | None = None,
+    limit: int = Query(default=JOURNAL_LIMIT, ge=1, le=JOURNAL_LIMIT),
+) -> dict:
+    """Журнал Комментатора в окне источника: новые сверху."""
+    source = await _get_or_404(repo, public_id)  # чужой → 404, не 403
+    stmt = repo.query(CommentLog).where(CommentLog.monitor_id == source.id)
+    if status:
+        if status not in COMMENT_STATUSES:
+            # 422, как у любого неверного параметра: пустой список вместо
+            # отказа выглядел бы «таких записей нет»
+            raise HTTPException(status_code=422, detail=f"Неизвестный статус: {status}")
+        stmt = stmt.where(CommentLog.status == status)
+    rows = await repo.db.scalars(stmt.order_by(CommentLog.id.desc()).limit(limit))
+    return {"entries": [_journal_entry(row) for row in rows]}
+
+
+def _journal_entry(row: CommentLog) -> dict[str, Any]:
+    # Служебное (id сообщений бота, шаг диалога, автор реплики) наружу не идёт:
+    # окну оно не нужно, а id чужого человека — тем более.
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "status": row.status,
+        "mode": row.mode,
+        "created_at": row.created_at,
+        "post_date": row.post_date,
+        "chat_title": row.chat_title,
+        "post_url": row.post_url,
+        "post_summary": row.post_summary,
+        "precheck_verdict": row.precheck_verdict,
+        "precheck_probability": row.precheck_probability,
+        "skip_reason": row.skip_reason,
+        "placeholder_text": row.placeholder_text,
+        "comment_text": row.comment_text,
+        "comment_url": row.comment_url,
+        "sent_at": row.sent_at,
+        "latency_ms": row.latency_ms,
+        "error": row.error,
+    }
+
+
+@router.get("/api/commenter/defaults")
+async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    """Умолчания и подсказки формы Комментатора — одна точка правды с
+    конвейером, — и что из режимов доступно этому кабинету сейчас."""
+    return {
+        **COMMENTER_DEFAULTS,
+        "writer_prompt": DEFAULT_WRITER_PROMPT,
+        "replies_prompt": DEFAULT_REPLY_PROMPT,
+        "hints": {
+            "skip_categories": HINT_SKIP_CATEGORIES,
+            "writer_prompt": HINT_WRITER_PROMPT,
+            "replies_prompt": HINT_REPLIES_PROMPT,
+            "daily_limit": HINT_DAILY_LIMIT,
+            "delay": HINT_DELAY,
+            "writer_model": HINT_MODEL,
+        },
+        "availability": await _cabinet_can(repo),
+    }
 
 
 @router.delete("/api/sources/{public_id}")
