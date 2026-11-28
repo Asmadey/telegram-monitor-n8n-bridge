@@ -89,6 +89,7 @@ from app.services.jobs import (
     claim_next_job,
     fail_job,
     finish_job,
+    next_due,
     requeue_hung_jobs,
 )
 from app.services.journal import add_log, redact
@@ -228,6 +229,19 @@ MAX_CHECK_DETAIL = 480
 RETRY_SECONDS = 60
 LEADER_RETRY_INTERVAL = 5.0
 
+# Быстрая дорожка Комментатора (15.8б). Проход упал целиком (база
+# недоступна) — пауза перед повтором, а не горячий цикл.
+LANE_RETRY_INTERVAL = 5.0
+# Потолок задач за проход: дальше — новый проход с пересчётом будильника,
+# а не бесконечный цикл в одной сессии.
+LANE_MAX_JOBS = 20
+# Будильник ставится чуть позже срока: срок сравнивает база, и проснуться
+# на волосок раньше — значит пустой проход и второй будильник.
+LANE_WAKE_SLACK = 0.05
+# Нижняя граница сна между проходами: срок уже наступил, а захват пуст
+# (задачу забрал тик) — без неё дорожка крутилась бы вхолостую.
+LANE_MIN_WAIT = 0.1
+
 
 def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
@@ -337,6 +351,15 @@ class Worker:
         self.llm = process_messages_batch_with_llm
         self._stop = asyncio.Event()
         self._leadership: Callable[[], Awaitable[bool]] | None = None
+        # Быстрая дорожка `comment_post` (15.8б): будильник, флаг лидерства,
+        # который выставляет цикл (своё соединение блокировки дорожка не
+        # трогает — оно одно и занято циклом), и замок исполнения. Дорожка
+        # живёт только при настоящем тике: подставной тик — это тест
+        # жизненного цикла, и работу там ведёт сам тест.
+        self._urgent = asyncio.Event()
+        self._is_leader = False
+        self._fast_lane = tick is None
+        self._comment_lock = asyncio.Lock()
         # Слушатель Комментатора (15.7). Сессиймейкер — лениво, как у тика:
         # обработчику нужна СВОЯ сессия, а не сессия тика.
         self.listener = CommenterListener(
@@ -344,6 +367,7 @@ class Worker:
             telegram=self.telegram,
             sessionmaker=lambda: self._sessionmaker or get_sessionmaker(),
             resolve=self._resolve_channel,
+            on_enqueued=self.wake_comment_lane,
         )
         # Конвейер `comment_post` (15.8); зависимости — атрибуты, тест их подменяет.
         self.commenter = CommenterPipeline()
@@ -351,6 +375,11 @@ class Worker:
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
         self._stop.set()
+        self._urgent.set()
+
+    def wake_comment_lane(self) -> None:
+        """Разбудить быструю дорожку: в очереди есть `comment_post`."""
+        self._urgent.set()
 
     # ------------------------------------------------------------------
     # Тик
@@ -413,48 +442,69 @@ class Worker:
             job = await claim_next_job(db)
             if job is None:
                 break
-            # id и вид запоминаются ДО выполнения: rollback ниже обесценивает
-            # (expire) ORM-объект, и любое обращение к его полю после отката
-            # — это ленивая загрузка, то есть MissingGreenlet в async-сессии
-            job_id, job_kind = job.id, job.kind
-            try:
-                await self._run_job(db, job, **senders)
-            except JobDeferred as deferred:
-                await db.rollback()
-                stale = await db.get(Job, job_id)
-                if stale is not None:
-                    stale.status = "pending"
-                    stale.started_at = None
-                    stale.finished_at = None
-                    stale.retry_after = deferred.retry_after
-                    stale.error = None
-                    await db.commit()
-            except Exception as exc:  # noqa: BLE001 — очередь живёт дальше
-                await db.rollback()
-                stale = await db.get(Job, job_id)
-                if stale is not None:
-                    # redact: текст исключения httpx несёт Authorization:
-                    # Bearer, а jobs.error виден в интерфейсе — второй сток
-                    # для секретов после журнала (4.6)
-                    if job_kind == KIND_BATCH:
-                        stale.status = "pending"
-                        stale.started_at = None
-                        stale.attempts = (stale.attempts or 0) + 1
-                        stale.retry_after = _retry_deadline(exc)
-                        stale.error = redact(_reason(exc))[:MAX_ERROR_CHARS]
-                        await db.commit()
-                    else:
-                        await fail_job(
-                            db, stale, error=redact(_reason(exc))[:MAX_ERROR_CHARS]
-                        )
-                logger.warning(
-                    "задача %s (%s) упала: %s", job_id, job_kind, redact(_reason(exc))
-                )
-            else:
-                await finish_job(db, job)
+            if await self._execute_job(db, job, **senders):
                 done += 1
             await self._beat(db)
         return done
+
+    async def _execute_job(self, db, job, **senders) -> bool:
+        """Выполнить захваченную задачу и записать исход; True — выполнена.
+
+        Общий путь тика и быстрой дорожки: отложение, повтор батча и падение
+        пишутся одинаково, кто бы задачу ни взял.
+        """
+        # id и вид запоминаются ДО выполнения: rollback ниже обесценивает
+        # (expire) ORM-объект, и любое обращение к его полю после отката
+        # — это ленивая загрузка, то есть MissingGreenlet в async-сессии
+        job_id, job_kind = job.id, job.kind
+        try:
+            if job_kind == KIND_COMMENT_POST:
+                # Тик и дорожка — разные корутины, и задачи Комментатора у
+                # них исполняются по одной: суточный лимит слоя 15.4 —
+                # проверка перед отправкой, и две параллельные отправки
+                # одного аккаунта прошли бы её обе.
+                async with self._comment_lock:
+                    await self._run_job(db, job, **senders)
+            else:
+                await self._run_job(db, job, **senders)
+        except JobDeferred as deferred:
+            await db.rollback()
+            stale = await db.get(Job, job_id)
+            if stale is not None:
+                stale.status = "pending"
+                stale.started_at = None
+                stale.finished_at = None
+                stale.retry_after = deferred.retry_after
+                stale.error = None
+                await db.commit()
+            if job_kind == KIND_COMMENT_POST:
+                # дорожка пересчитает будильник — и когда отложил тик
+                self.wake_comment_lane()
+            return False
+        except Exception as exc:  # noqa: BLE001 — очередь живёт дальше
+            await db.rollback()
+            stale = await db.get(Job, job_id)
+            if stale is not None:
+                # redact: текст исключения httpx несёт Authorization:
+                # Bearer, а jobs.error виден в интерфейсе — второй сток
+                # для секретов после журнала (4.6)
+                if job_kind == KIND_BATCH:
+                    stale.status = "pending"
+                    stale.started_at = None
+                    stale.attempts = (stale.attempts or 0) + 1
+                    stale.retry_after = _retry_deadline(exc)
+                    stale.error = redact(_reason(exc))[:MAX_ERROR_CHARS]
+                    await db.commit()
+                else:
+                    await fail_job(
+                        db, stale, error=redact(_reason(exc))[:MAX_ERROR_CHARS]
+                    )
+            logger.warning(
+                "задача %s (%s) упала: %s", job_id, job_kind, redact(_reason(exc))
+            )
+            return False
+        await finish_job(db, job)
+        return True
 
     async def _run_job(self, db, job, **senders) -> None:
         try:
@@ -1971,17 +2021,101 @@ class Worker:
         return cleaned
 
     # ------------------------------------------------------------------
+    # Быстрая дорожка Комментатора (15.8б)
+    # ------------------------------------------------------------------
+
+    async def run_comment_lane(self, **senders) -> None:
+        """Разбирать `comment_post` сразу, а не на тике.
+
+        Первые комментарии под постом видят все, а тик приходит раз в 30 с —
+        и задержка «от–до» ждала бы следующего. Дорожка — корутина рядом с
+        циклом: спит на будильнике `_urgent`, который будят слушатель (после
+        коммита постановки) и собственный таймер на ближайший `retry_after`
+        отложенной задачи. Очередь при этом остаётся единственным источником
+        правды: задача берётся тем же атомарным захватом, что у тика
+        (`claim_next_job`, сужен видом), и исход пишется тем же
+        `_execute_job`. Тик — страховка: всё, что дорожка не взяла, он
+        подберёт как раньше.
+
+        Задачи — по одной, в своей сессии (факт 4 CLAUDE.md): долгое в них —
+        модель, а задержка «от–до» не ждётся, а откладывается, так что
+        очередь из нескольких постов разбирается за секунды. Параллельные
+        отправки одного аккаунта обошли бы суточный лимит 15.4.
+
+        Отметку живости дорожка НЕ ставит: по ней видно, что идёт тик, и
+        живая дорожка не должна прятать вставший тик. Ничего не делает, пока
+        процесс не лидер — флаг выставляет цикл `run`.
+        """
+        while not self._stop.is_set():
+            self._urgent.clear()
+            wait: float | None = None
+            if self._is_leader:
+                try:
+                    wait = await self._lane_pass(**senders)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — дорожка живёт дальше
+                    logger.warning(
+                        "быстрая дорожка Комментатора упала: %s", redact(_reason(exc))
+                    )
+                    wait = LANE_RETRY_INTERVAL
+            if self._stop.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._urgent.wait(), timeout=wait)
+            except TimeoutError:
+                pass
+
+    async def _lane_pass(self, **senders) -> float | None:
+        """Один проход дорожки; через сколько секунд проснуться (None — до
+        будильника)."""
+        maker = self._sessionmaker or get_sessionmaker()
+        async with maker() as db:
+            for _ in range(LANE_MAX_JOBS):
+                if self._stop.is_set() or not self._is_leader:
+                    return None
+                job = await claim_next_job(db, kind=KIND_COMMENT_POST)
+                if job is None:
+                    break
+                await self._execute_job(db, job, **senders)
+            else:
+                return 0.0  # очередь не исчерпана — сразу новый проход
+            due = await next_due(db, kind=KIND_COMMENT_POST)
+        if due is None:
+            return None
+        left = (due - _utcnow()).total_seconds() + LANE_WAKE_SLACK
+        return max(LANE_MIN_WAIT, left)
+
+    def _ensure_lane(self, lane: asyncio.Task | None) -> asyncio.Task | None:
+        """Поднять дорожку, если её нет или она умерла (ошибку — в лог)."""
+        if not self._fast_lane:
+            return None
+        if lane is not None and lane.done():
+            died = None if lane.cancelled() else lane.exception()
+            if died is not None:
+                logger.warning(
+                    "быстрая дорожка Комментатора умерла: %s", redact(_reason(died))
+                )
+            lane = None
+        if lane is None:
+            lane = asyncio.create_task(self.run_comment_lane())
+        return lane
+
+    # ------------------------------------------------------------------
     # Цикл
     # ------------------------------------------------------------------
 
     async def run(self) -> None:
         """Цикл до request_stop; в finally — close пула ВСЕГДА (и при
         падении тика тоже): чужие MTProto-сессии нельзя бросать живыми."""
+        lane: asyncio.Task | None = None
         try:
             while not self._stop.is_set():
+                lane = self._ensure_lane(lane)
                 # Guard failures terminate the process and close Telegram clients.
                 # They must not be swallowed as recoverable poll errors.
                 if self._leadership is not None and not await self._leadership():
+                    self._is_leader = False
                     try:
                         await asyncio.wait_for(
                             self._stop.wait(), timeout=self._tick_interval
@@ -1989,6 +2123,10 @@ class Worker:
                     except TimeoutError:
                         pass
                     continue
+                if not self._is_leader:
+                    # стал лидером — дорожка разбирает то, что уже в очереди
+                    self._is_leader = True
+                    self.wake_comment_lane()
                 try:
                     await self._tick()
                 except asyncio.CancelledError:
@@ -2003,6 +2141,13 @@ class Worker:
                 except TimeoutError:
                     pass
         finally:
+            self._is_leader = False
+            if lane is not None:
+                lane.cancel()
+                try:
+                    await lane
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass  # закрыть пул важнее исхода дорожки
             await self.pool.close()
             logger.info("воркер остановлен, пул закрыт")
 

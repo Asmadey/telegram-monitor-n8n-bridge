@@ -183,8 +183,12 @@ class CommenterListener:
         sessionmaker: Callable[[], Any],
         resolve: Callable[[Any, dict], Awaitable[Any]],
         clock: Callable[[], float] = time.monotonic,
+        on_enqueued: Callable[[], None] | None = None,
     ):
         self.pool = pool
+        # Будильник быстрой дорожки (15.8б): зовётся ПОСЛЕ коммита постановки,
+        # иначе дорожка проснётся раньше, чем задача станет видна.
+        self._on_enqueued = on_enqueued
         self.telegram = telegram
         # фабрика фабрики: сессиймейкер воркера разрешается лениво
         self._sessionmaker = sessionmaker
@@ -430,10 +434,10 @@ class CommenterListener:
         if post_date is None or not isinstance(post_id, int):
             return 0
 
+        queued = 0
         async with self._lock(user_id):
             maker = self._sessionmaker()
             async with maker() as db:
-                queued = 0
                 for target in await self._targets(db, user_id, chat_id):
                     hit = stop_word_hit(text, target["stop_words"])
                     if hit is not None:
@@ -460,7 +464,10 @@ class CommenterListener:
                         },
                     )
                     queued += 1
-                return queued
+        if queued and self._on_enqueued is not None:
+            # enqueue_job коммитит каждую задачу — здесь они уже в базе
+            self._on_enqueued()
+        return queued
 
     async def _targets(self, db, user_id: int, chat_id: int) -> list[dict]:
         """Включённые каналы активных Комментаторов владельца с этим чатом.

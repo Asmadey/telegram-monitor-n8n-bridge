@@ -174,15 +174,52 @@ async def test_hung_call_still_stops_the_heartbeat(db, user, monkeypatch):
     задаче. Поэтому вызов, который не возвращается, до следующей отметки
     дойти не даёт — и снаружи это по-прежнему «воркер мёртв».
     """
+    # Первая версия запрещала в модуле воркера ЛЮБОЙ `create_task`, раз в
+    # нём вообще встречается слово heartbeat. Это строже контракта: фоновая
+    # корутина, которая отметку не ставит, его не нарушает — а быстрая
+    # дорожка Комментатора (15.8б) именно такая. Проверяется то, что
+    # запрещено на деле: корутина, отданная в `create_task`, не ставит
+    # отметку сама. Неопознанная цель — отказ, а не пропуск.
+    import ast
     import inspect
 
     from app import worker as worker_module
 
     source = inspect.getsource(worker_module)
-    assert "asyncio.create_task" not in source or "heartbeat" not in source.lower(), (
-        "удар сердца вынесен в независимую задачу — тогда зависший тик "
-        "снова выглядит живым, а это ровно то, что 10.2 запрещает"
-    )
+    tree = ast.parse(source)
+    functions = {
+        node.name: ast.get_source_segment(source, node) or ""
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    spawned = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("create_task", "ensure_future")
+        ):
+            continue
+        target = node.args[0] if node.args else None
+        callee = target.func if isinstance(target, ast.Call) else None
+        name = (
+            callee.attr
+            if isinstance(callee, ast.Attribute)
+            else callee.id
+            if isinstance(callee, ast.Name)
+            else None
+        )
+        assert name in functions, (
+            "в фон отдано то, что тест не может проверить: "
+            f"{ast.get_source_segment(source, node)}"
+        )
+        spawned.append(name)
+    for name in spawned:
+        body = functions[name].lower()
+        assert "heartbeat" not in body and "_beat(" not in body, (
+            f"удар сердца вынесен в независимую задачу ({name}) — тогда "
+            "зависший тик снова выглядит живым, а это ровно то, что 10.2 запрещает"
+        )
 
 
 @pytest.mark.asyncio
