@@ -33,6 +33,7 @@ pytestmark = pytest.mark.asyncio
 GOOD_WEBHOOK = "https://n8n.example.com/webhook/abc"
 OPENROUTER_KEY = "sk-" + "or-v1-" + "fedcba9876543210" * 2
 BOT_TOKEN = "9876" + "54321:" + "AAF-" + "zyxwvutsrqponmlkjihgfedcba543210"
+OLLAMA_KEY = "olm" + "-test-" + "fedcba9876543210" * 2
 
 
 @pytest.fixture
@@ -111,8 +112,10 @@ async def test_routine_settings_response_still_has_no_raw_secret(
     [
         ("/api/openrouter", {"api_key": OPENROUTER_KEY}, OPENROUTER_KEY),
         ("/api/telegram-forward", {"bot_token": BOT_TOKEN}, BOT_TOKEN),
+        # ключ Ollama Cloud (15.2) — по тем же правилам, что ключ OpenRouter
+        ("/api/ollama", {"api_key": OLLAMA_KEY}, OLLAMA_KEY),
     ],
-    ids=["openrouter", "telegram-bot"],
+    ids=["openrouter", "telegram-bot", "ollama"],
 )
 async def test_owner_can_reveal_own_secret(
     anon_client, db, user, allow_webhook, url, save, field
@@ -126,14 +129,16 @@ async def test_owner_can_reveal_own_secret(
 
 
 @pytest.mark.parametrize(
-    "url", ["/api/openrouter/reveal", "/api/telegram-forward/reveal"]
+    "url",
+    ["/api/openrouter/reveal", "/api/telegram-forward/reveal", "/api/ollama/reveal"],
 )
 async def test_reveal_is_closed_to_anonymous(anon_client, url):
     assert (await anon_client.post(url)).status_code == 401
 
 
 @pytest.mark.parametrize(
-    "url", ["/api/openrouter/reveal", "/api/telegram-forward/reveal"]
+    "url",
+    ["/api/openrouter/reveal", "/api/telegram-forward/reveal", "/api/ollama/reveal"],
 )
 async def test_reveal_of_a_missing_secret_is_empty_not_a_crash(
     anon_client, db, user, url

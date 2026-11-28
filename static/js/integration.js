@@ -1,5 +1,5 @@
-// integration.js — вкладка «Интеграции»: OpenRouter (каталог моделей,
-// тест LLM), Telegram-бот, JSON-пример вебхука, автоочистка БД
+// integration.js — вкладка «Интеграции»: активный ИИ-провайдер (15.2),
+// OpenRouter (каталог моделей, тест LLM), Ollama Cloud, Telegram-бот, JSON-пример вебхука, автоочистка БД
 // (задача 5.1, разрез index.html).
 //
 // selectModelItem и quickFilterModel вызываются из inline-JS разметки —
@@ -25,6 +25,24 @@ const saveOpenRouterBtn = document.getElementById('saveOpenRouterBtn');
 const testOpenRouterBtn = document.getElementById('testOpenRouterBtn');
 const openrouterTestResultBox = document.getElementById('openrouterTestResultBox');
 const openrouterTestResultText = document.getElementById('openrouterTestResultText');
+
+// Активный провайдер и Ollama Cloud (15.2)
+const llmProviderSelect = document.getElementById('llmProviderSelect');
+const llmProviderStatus = document.getElementById('llmProviderStatus');
+const ollamaModel = document.getElementById('ollamaModel');
+const ollamaModelsDropdown = document.getElementById('ollamaModelsDropdown');
+const ollamaModelsStatus = document.getElementById('ollamaModelsStatus');
+const refreshOllamaModelsBtn = document.getElementById('refreshOllamaModelsBtn');
+const ollamaApiKey = document.getElementById('ollamaApiKey');
+const toggleOllamaKeyVisibility = document.getElementById('toggleOllamaKeyVisibility');
+const clearOllamaKeyBtn = document.getElementById('clearOllamaKeyBtn');
+const ollamaKeyStatus = document.getElementById('ollamaKeyStatus');
+const saveOllamaBtn = document.getElementById('saveOllamaBtn');
+const testOllamaBtn = document.getElementById('testOllamaBtn');
+const ollamaTestResultBox = document.getElementById('ollamaTestResultBox');
+const ollamaTestResultText = document.getElementById('ollamaTestResultText');
+const DEFAULT_OLLAMA_MODEL = 'gpt-oss:120b';
+const PROVIDER_NAMES = { openrouter: 'OpenRouter', ollama: 'Ollama Cloud' };
 
 // Telegram Bot Forward
 const tgBotToken = document.getElementById('tgBotToken');
@@ -409,6 +427,217 @@ testOpenRouterBtn.addEventListener('click', async () => {
     testOpenRouterBtn.disabled = false;
     testOpenRouterBtn.textContent = 'Тест OpenRouter';
     showToast('Ошибка сети: ' + e.message, true);
+  }
+});
+
+// ==================== АКТИВНЫЙ ПРОВАЙДЕР (15.2) ====================
+// Один на весь кабинет: через него пишется весь текст, включая «Сводку».
+
+let currentProvider = 'openrouter';
+
+function showProvider(data) {
+  currentProvider = data.provider || 'openrouter';
+  llmProviderSelect.value = currentProvider;
+  const ready = currentProvider === 'ollama' ? data.has_ollama_key : data.has_openrouter_key;
+  llmProviderStatus.textContent = ready
+    ? `Текст пишет ${PROVIDER_NAMES[currentProvider]}.`
+    : `У ${PROVIDER_NAMES[currentProvider]} нет ключа — разбор не запустится.`;
+  llmProviderStatus.style.color = ready ? 'var(--accent-green-deep)' : 'var(--accent-red)';
+}
+
+export async function loadLlmProvider() {
+  try {
+    const res = await apiGet('/api/llm-provider');
+    if (res.ok) showProvider(await res.json());
+  } catch (e) {
+    console.error('Error loading LLM provider:', e);
+  }
+}
+
+llmProviderSelect.addEventListener('change', async () => {
+  const chosen = llmProviderSelect.value;
+  try {
+    const res = await apiFetch('/api/llm-provider', { method: 'POST', body: { provider: chosen } });
+    const data = await res.json();
+    if (res.ok) {
+      showProvider(data);
+      showToast(`Активный провайдер: ${PROVIDER_NAMES[chosen]}`);
+    } else {
+      // отказ (нет ключа Ollama) — переключатель возвращается на прежнего
+      llmProviderSelect.value = currentProvider;
+      showToast(data.detail || 'Не удалось сменить провайдера', true);
+    }
+  } catch (e) {
+    llmProviderSelect.value = currentProvider;
+    showToast('Ошибка сети: ' + e.message, true);
+  }
+});
+
+// ==================== OLLAMA CLOUD (15.2) ====================
+// Список моделей — из /api/tags облака ключом тенанта. Не загрузился —
+// поле остаётся обычным вводом: ID модели можно вписать руками.
+
+let ollamaModels = [];
+
+function hideOllamaDropdown() {
+  ollamaModelsDropdown.style.display = 'none';
+}
+
+function renderOllamaDropdown(query = '') {
+  const q = query.trim().toLowerCase();
+  const filtered = q ? ollamaModels.filter(m => m.id.toLowerCase().includes(q)) : ollamaModels;
+  if (ollamaModels.length === 0) {
+    hideOllamaDropdown();
+    return;
+  }
+  if (filtered.length === 0) {
+    ollamaModelsDropdown.innerHTML = html`
+      <div class="u-p-md u-ta-center u-c-mute u-fs-caption">
+        Модели по запросу <b>"${query}"</b> в списке нет.<br>
+        <span class="u-fs-eyebrow-sm u-c-body-mid">Можно сохранить введённый ID модели.</span>
+      </div>
+    `;
+  } else {
+    ollamaModelsDropdown.innerHTML = filtered.map(m => {
+      const isCurrent = m.id === ollamaModel.value.trim();
+      return html`
+        <div class="autocomplete-item ${isCurrent ? 'selected' : ''}" data-ollama-model="${m.id}">
+          <div class="autocomplete-item-name">${raw(highlightText(m.id, q))}</div>
+          ${isCurrent ? raw(`<span class="u-fs-eyebrow-sm u-c-accent-purple u-fw-700">✓</span>`) : ''}
+        </div>
+      `;
+    }).join('');
+  }
+  ollamaModelsDropdown.style.display = 'block';
+}
+
+// Делегирование вместо onclick (CSP): свой атрибут, чтобы выбор в списке
+// Ollama не попадал в поле модели OpenRouter.
+document.addEventListener('click', (event) => {
+  const item = event.target.closest('.autocomplete-item[data-ollama-model]');
+  if (item) {
+    ollamaModel.value = item.dataset.ollamaModel;
+    hideOllamaDropdown();
+    showToast(`Выбрана модель: ${item.dataset.ollamaModel}`);
+    return;
+  }
+  if (!ollamaModel.contains(event.target) && !ollamaModelsDropdown.contains(event.target)) {
+    hideOllamaDropdown();
+  }
+});
+
+ollamaModel.addEventListener('input', () => renderOllamaDropdown(ollamaModel.value));
+ollamaModel.addEventListener('focus', () => renderOllamaDropdown(ollamaModel.value));
+ollamaModel.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') hideOllamaDropdown();
+});
+
+async function loadOllamaModels() {
+  refreshOllamaModelsBtn.disabled = true;
+  try {
+    const res = await apiGet('/api/ollama/models');
+    const data = await res.json();
+    if (res.ok) {
+      ollamaModels = data.models || [];
+      ollamaModelsStatus.textContent = `Моделей в облаке: ${data.total || 0}.`;
+    } else {
+      ollamaModels = [];
+      ollamaModelsStatus.textContent = `${data.detail || 'Список моделей не загрузился'} — ID модели можно ввести вручную.`;
+    }
+  } catch (e) {
+    ollamaModels = [];
+    ollamaModelsStatus.textContent = 'Список моделей не загрузился — ID модели можно ввести вручную.';
+  } finally {
+    refreshOllamaModelsBtn.disabled = false;
+  }
+}
+
+refreshOllamaModelsBtn.addEventListener('click', async () => {
+  await loadOllamaModels();
+  renderOllamaDropdown('');
+});
+
+toggleOllamaKeyVisibility.addEventListener('click', () => {
+  toggleSecretVisibility(ollamaApiKey, toggleOllamaKeyVisibility, '/api/ollama/reveal');
+});
+
+export async function loadOllamaConfig() {
+  try {
+    const res = await apiGet('/api/ollama');
+    const data = await res.json();
+    ollamaModel.value = data.model || DEFAULT_OLLAMA_MODEL;
+    fillSecretField(ollamaApiKey, ollamaKeyStatus, {
+      present: data.has_key, masked: data.api_key_masked, noun: 'Ключ'
+    });
+    if (data.has_key) {
+      await loadOllamaModels();
+    } else {
+      ollamaModels = [];
+      ollamaModelsStatus.textContent = 'Сохраните ключ — список моделей подгрузится из облака.';
+    }
+  } catch (e) {
+    console.error('Error loading Ollama config:', e);
+  }
+}
+
+saveOllamaBtn.addEventListener('click', async () => {
+  saveOllamaBtn.disabled = true;
+  try {
+    const res = await apiFetch('/api/ollama', {
+      method: 'POST',
+      body: withSecret({ model: ollamaModel.value.trim() }, 'api_key', ollamaApiKey)
+    });
+    if (res.ok) {
+      showToast('Настройки Ollama Cloud сохранены');
+      await loadOllamaConfig();
+      await loadLlmProvider();
+    } else {
+      const err = await res.json();
+      showToast(err.detail || 'Ошибка сохранения', true);
+    }
+  } catch (e) {
+    showToast('Ошибка: ' + e.message, true);
+  } finally {
+    saveOllamaBtn.disabled = false;
+  }
+});
+
+clearOllamaKeyBtn.addEventListener('click', async () => {
+  const warning = currentProvider === 'ollama'
+    ? 'Удалить сохранённый ключ Ollama Cloud? Ollama — активный провайдер, разбор постов перестанет работать.'
+    : 'Удалить сохранённый ключ Ollama Cloud?';
+  if (!confirm(warning)) return;
+  try {
+    const res = await clearSecret('/api/ollama', 'api_key');
+    if (res.ok) {
+      showToast('Ключ Ollama Cloud удалён');
+      await loadOllamaConfig();
+      await loadLlmProvider();
+    } else {
+      showToast('Не удалось удалить ключ', true);
+    }
+  } catch (e) {
+    showToast('Ошибка: ' + e.message, true);
+  }
+});
+
+testOllamaBtn.addEventListener('click', async () => {
+  testOllamaBtn.disabled = true;
+  ollamaTestResultBox.hidden = true;
+  try {
+    const res = await apiFetch('/api/ollama/test', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.status === 'ok') {
+      showToast(`Тест успешен (${data.result.model})!`);
+      ollamaTestResultText.textContent = data.result.response;
+      ollamaTestResultBox.hidden = false;
+    } else {
+      showToast(data.detail || 'Ошибка тестирования Ollama Cloud', true);
+    }
+  } catch (e) {
+    showToast('Ошибка сети: ' + e.message, true);
+  } finally {
+    testOllamaBtn.disabled = false;
   }
 });
 

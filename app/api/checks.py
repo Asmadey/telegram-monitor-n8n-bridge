@@ -1,5 +1,7 @@
 """Проверочные кнопки интеграций (К2) — порт server.py:1544, 1719, 1773.
 
+С 15.2 — ещё проверка ключа Ollama Cloud.
+
 «Тестовый вебхук», «проверить ключ», «тестовое сообщение». В монолите каждая
 ходит наружу прямо из обработчика и открыта всему интернету.
 
@@ -73,6 +75,25 @@ async def get_outbound():
             if not response:
                 raise RuntimeError("OpenRouter returned an empty response")
             return {"model": model, "response": response, "tokens": tokens}
+        if kind == "ollama":
+            from app.services import llm
+
+            model = str((payload or {}).get("model") or llm.DEFAULT_OLLAMA_MODEL)
+            caller = llm.ollama_caller(api_key=target, model=model)
+            response, tokens = await caller(
+                {
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Reply with OK to verify this connection.",
+                        }
+                    ],
+                }
+            )
+            if not response:
+                raise RuntimeError("Ollama Cloud returned an empty response")
+            return {"model": model, "response": response, "tokens": tokens}
         if kind == "telegram_bot":
             from app.services import dispatch
 
@@ -121,6 +142,7 @@ async def _run_check(
         provider = {
             "webhook": "n8n",
             "openrouter": "OpenRouter",
+            "ollama": "Ollama Cloud",
             "telegram_bot": "Telegram Bot API",
         }.get(kind, "Внешний сервис")
         await add_log(
@@ -169,6 +191,21 @@ async def test_openrouter(
             "base_url": row.openrouter_base_url if row else "",
             "model": row.openrouter_model if row else "",
         },
+    )
+
+
+@router.post("/api/ollama/test")
+async def test_ollama(
+    repo: TenantRepo = Depends(get_tenant_repo), outbound=Depends(get_outbound)
+) -> dict:
+    row, secrets = await _secrets(repo)
+    return await _run_check(
+        repo,
+        outbound,
+        "ollama",
+        secrets.get("ollama_api_key", ""),
+        "Ключ Ollama Cloud не задан",
+        {"model": (row.ollama_model if row else "") or ""},
     )
 
 

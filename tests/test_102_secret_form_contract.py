@@ -46,7 +46,7 @@ SECRET_FIELDS = ("api_key", "bot_token", "webhook_url")
 
 # Поля ввода, в которые секрет вводят. Сырое значение в них не приходит
 # никогда, поэтому пустота — норма, а не признак «пользователь стёр».
-SECRET_INPUTS = ("openrouterApiKey", "tgBotToken", "webhookUrlInput")
+SECRET_INPUTS = ("openrouterApiKey", "ollamaApiKey", "tgBotToken", "webhookUrlInput")
 
 
 def _js_sources() -> list[pathlib.Path]:

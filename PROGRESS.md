@@ -5284,3 +5284,25 @@ CASCADE, CHECK на режим/лимит/задержку), `comment_log` (SET 
 `Operations.context`. SQLite не держит внешние ключи без `PRAGMA foreign_keys=ON` —
 тест каскада заводит свою базу. `chat_id`/`post_id` журнала NOT NULL: NULL в
 уникальном индексе ничему не равен, и ключ перестал бы держать.
+
+## 2026-11-28 — Фаза 15, задача 15.2: реестр LLM-провайдеров
+
+**Сделано.** Ревизия `0024` (только expand): `integrations.llm_provider` (по умолчанию
+`openrouter`), `ollama_api_key_encrypted`, `ollama_model`; перечень `LLM_PROVIDERS`.
+В `app/services/llm.py` — фабрика `llm_caller_for` и `ollama_caller`
+(`ollama.com/v1/chat/completions`, Bearer, без `response_format`); конвейер «Сводки» берёт
+ключ и модель активного провайдера, схему шлёт только OpenRouter. API `/api/ollama`
+(+ `/reveal`, `/test`, `/models`) и `/api/llm-provider` (Ollama без ключа — 400). На
+«Интеграции» — карточка «ИИ-провайдер» с переключателем и тумблером «AI Обработка», карточка
+«Ollama Cloud» со списком моделей и ручным вводом.
+
+**Подтверждено.** `tests/test_171_llm_providers.py` — 18 зелёных, сначала 16 красных (часть —
+на `TypeError`/`ImportError` новых имён, ядро — на `assert`). Полный прогон 1043 passed,
+9 skipped; ruff, mypy чисты. Свипы дополнены: test_30 (каталог Ollama — прокси чужого
+сервиса), test_102 (`ollamaApiKey`), test_103 (reveal Ollama).
+
+**Не сработало / ловушки.** Без `llm_caller` конвейер строит вызов сам — проверять провайдера
+пришлось подменой `httpx.AsyncClient` в модуле, иначе тест видел бы только подменённый
+caller, а не адрес и тело запроса. Живой Ollama Cloud не вызывался; модель по умолчанию
+`gpt-oss:120b` — предположение. Тумблер «AI Обработка» переехал из карточки OpenRouter в
+карточку провайдера (смысл колонки `openrouter_enabled` теперь общий).

@@ -47,6 +47,10 @@ BigIntPK = BigInteger().with_variant(Integer, "sqlite")
 # прогона, а здесь её ловит любой импорт.
 # Тип действия источника (15.1) — он же сценарий записи журнала (`logs`).
 ACTION_KINDS = ("digest", "commenter")
+# Активный LLM-провайдер кабинета (15.2): через него пишется весь текст —
+# и «Сводка», и комментарии. Классификация (15.3) всегда идёт через
+# OpenRouter: structured output облако Ollama не умеет.
+LLM_PROVIDERS = ("openrouter", "ollama")
 # Режим Комментатора: `approve` — комментарий ждёт одобрения человека,
 # `auto` — уходит сам.
 COMMENTER_MODES = ("approve", "auto")
@@ -466,9 +470,20 @@ class Integration(Base):
     openrouter_model: Mapped[str] = mapped_column(
         String(128), nullable=False, default="deepseek/deepseek-v4-flash"
     )
+    # Имя историческое: с 15.2 это «обработка ИИ включена» для ЛЮБОГО
+    # провайдера, а не только OpenRouter. Не переименовывается: переименование
+    # колонки — две ревизии в двух релизах (expand/contract), а смысл
+    # описывается и здесь.
     openrouter_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
     )
+    # Активный провайдер (LLM_PROVIDERS) — на весь кабинет (15.2).
+    llm_provider: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="openrouter", server_default="openrouter"
+    )
+    # Ollama Cloud: ключ только зашифрованным, NULL — ключа нет.
+    ollama_api_key_encrypted: Mapped[str | None] = mapped_column(Text)
+    ollama_model: Mapped[str | None] = mapped_column(String(255))
     webhook_url_encrypted: Mapped[str] = mapped_column(Text, nullable=False, default="")
     auto_webhook_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True

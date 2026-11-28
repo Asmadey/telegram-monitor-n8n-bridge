@@ -19,7 +19,8 @@ from app.models import Integration
 from app.security.crypto import decrypt, encrypt
 
 # несекретные колонки, обновляемые конфигурационным путём (4.7); секреты
-# (telegram_bot_token, openrouter_api_key, webhook_url) сюда НЕ входят
+# (telegram_bot_token, openrouter_api_key, ollama_api_key, webhook_url) сюда
+# НЕ входят
 _CONFIG_FIELDS = frozenset(
     {
         "telegram_sender_id",
@@ -28,6 +29,9 @@ _CONFIG_FIELDS = frozenset(
         "openrouter_model",
         "openrouter_enabled",
         "auto_webhook_enabled",
+        # реестр провайдеров (15.2); значение llm_provider сверяет роутер
+        "llm_provider",
+        "ollama_model",
     }
 )
 
@@ -39,6 +43,7 @@ async def save_integration_secrets(
     bot_token: str | None = None,
     openrouter_api_key: str | None = None,
     webhook_url: str | None = None,
+    ollama_api_key: str | None = None,
 ) -> Integration:
     """Сохранить секреты интеграций зашифрованными (upsert по user_id)."""
     row = (
@@ -54,6 +59,11 @@ async def save_integration_secrets(
     if openrouter_api_key is not None:
         row.openrouter_api_key_encrypted = (
             encrypt(openrouter_api_key) if openrouter_api_key else ""
+        )
+    if ollama_api_key is not None:
+        # NULL, а не "": колонка добавлена ревизией 0024 без умолчания
+        row.ollama_api_key_encrypted = (
+            encrypt(ollama_api_key) if ollama_api_key else None
         )
     if webhook_url is not None:
         row.webhook_url_encrypted = encrypt(webhook_url) if webhook_url else ""
@@ -76,6 +86,11 @@ def integration_secrets(row: Integration) -> dict[str, str]:
         ),
         "webhook_url": (
             decrypt(row.webhook_url_encrypted) if row.webhook_url_encrypted else ""
+        ),
+        "ollama_api_key": (
+            decrypt(row.ollama_api_key_encrypted)
+            if row.ollama_api_key_encrypted
+            else ""
         ),
     }
 
