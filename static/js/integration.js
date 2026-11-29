@@ -26,9 +26,32 @@ const testOpenRouterBtn = document.getElementById('testOpenRouterBtn');
 const openrouterTestResultBox = document.getElementById('openrouterTestResultBox');
 const openrouterTestResultText = document.getElementById('openrouterTestResultText');
 
-// Активный провайдер и Ollama Cloud (15.2)
-const llmProviderSelect = document.getElementById('llmProviderSelect');
+// Активный провайдер и Ollama Cloud (15.2); вкладки одной карточки (15.2а)
 const llmProviderStatus = document.getElementById('llmProviderStatus');
+// Всё, что у провайдера своё на карточке: вкладка, её панель, метка
+// «● активен», строка «Сделать активным» и подсказка «Сначала сохраните ключ».
+// keyFlag — поле ответа /api/llm-provider о наличии сохранённого ключа.
+const PROVIDER_UI = {
+  openrouter: {
+    tab: document.getElementById('providerTabOpenrouter'),
+    panel: document.getElementById('providerPanelOpenrouter'),
+    mark: document.getElementById('openrouterActiveMark'),
+    row: document.getElementById('activateOpenrouterRow'),
+    button: document.getElementById('activateOpenrouterBtn'),
+    hint: document.getElementById('activateOpenrouterHint'),
+    keyFlag: 'has_openrouter_key',
+  },
+  ollama: {
+    tab: document.getElementById('providerTabOllama'),
+    panel: document.getElementById('providerPanelOllama'),
+    mark: document.getElementById('ollamaActiveMark'),
+    row: document.getElementById('activateOllamaRow'),
+    button: document.getElementById('activateOllamaBtn'),
+    hint: document.getElementById('activateOllamaHint'),
+    keyFlag: 'has_ollama_key',
+  },
+};
+const PROVIDER_ORDER = ['openrouter', 'ollama'];
 const ollamaModel = document.getElementById('ollamaModel');
 const ollamaModelsDropdown = document.getElementById('ollamaModelsDropdown');
 const ollamaModelsStatus = document.getElementById('ollamaModelsStatus');
@@ -371,6 +394,8 @@ saveOpenRouterBtn.addEventListener('click', async () => {
     if (res.ok) {
       showToast('Настройки OpenRouter сохранены');
       loadOpenRouterConfig();
+      // ключ мог появиться — кнопка «Сделать активным» оживает
+      loadLlmProvider();
     } else {
       const err = await res.json();
       showToast(err.detail || 'Ошибка сохранения', true);
@@ -392,6 +417,7 @@ if (clearApiKeyBtn) {
       if (res.ok) {
         showToast('Ключ OpenRouter удалён');
         loadOpenRouterConfig();
+        loadLlmProvider();
       } else {
         showToast('Не удалось удалить ключ', true);
       }
@@ -431,19 +457,68 @@ testOpenRouterBtn.addEventListener('click', async () => {
   }
 });
 
-// ==================== АКТИВНЫЙ ПРОВАЙДЕР (15.2) ====================
-// Один на весь кабинет: через него пишется весь текст, включая «Сводку».
+// ==================== АКТИВНЫЙ ПРОВАЙДЕР (15.2, 15.2а) ====================
+// Один на весь кабинет: через него пишется весь текст, включая «Сводку» и
+// «Комментатор». Провайдеры — вкладки одной карточки: вкладка только
+// показывает настройки, активного меняет кнопка «Сделать активным».
 
 let currentProvider = 'openrouter';
+// Вкладку активного провайдера открываем один раз, при первой загрузке:
+// повторные загрузки (после сохранения ключа) не уводят с вкладки, где
+// человек сейчас работает.
+let providerTabOpened = false;
+
+// Шаблон WAI-ARIA «Tabs»: выбранная вкладка — aria-selected="true" и
+// единственная в порядке Tab (roving tabindex), остальные — tabindex -1.
+function selectProviderTab(provider, focus = false) {
+  for (const name of PROVIDER_ORDER) {
+    const ui = PROVIDER_UI[name];
+    const selected = name === provider;
+    ui.tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+    ui.tab.tabIndex = selected ? 0 : -1;
+    ui.panel.hidden = !selected;
+  }
+  if (focus) PROVIDER_UI[provider].tab.focus();
+}
+
+for (const name of PROVIDER_ORDER) {
+  const ui = PROVIDER_UI[name];
+  ui.tab.addEventListener('click', () => selectProviderTab(name));
+  ui.tab.addEventListener('keydown', (e) => {
+    const at = PROVIDER_ORDER.indexOf(name);
+    let next = null;
+    if (e.key === 'ArrowRight') next = PROVIDER_ORDER[(at + 1) % PROVIDER_ORDER.length];
+    else if (e.key === 'ArrowLeft') next = PROVIDER_ORDER[(at - 1 + PROVIDER_ORDER.length) % PROVIDER_ORDER.length];
+    else if (e.key === 'Home') next = PROVIDER_ORDER[0];
+    else if (e.key === 'End') next = PROVIDER_ORDER[PROVIDER_ORDER.length - 1];
+    if (next === null) return;
+    e.preventDefault();
+    selectProviderTab(next, true);
+  });
+  ui.button.addEventListener('click', () => makeProviderActive(name));
+}
 
 function showProvider(data) {
   currentProvider = data.provider || 'openrouter';
-  llmProviderSelect.value = currentProvider;
-  const ready = currentProvider === 'ollama' ? data.has_ollama_key : data.has_openrouter_key;
+  for (const name of PROVIDER_ORDER) {
+    const ui = PROVIDER_UI[name];
+    const active = name === currentProvider;
+    const hasKey = Boolean(data[ui.keyFlag]);
+    ui.mark.hidden = !active;
+    ui.row.hidden = active;
+    // Без сохранённого ключа сервер отказал бы — кнопка неактивна сразу.
+    ui.button.disabled = !hasKey;
+    ui.hint.hidden = hasKey;
+  }
+  const ready = Boolean(data[PROVIDER_UI[currentProvider].keyFlag]);
   llmProviderStatus.textContent = ready
     ? `Текст пишет ${PROVIDER_NAMES[currentProvider]}.`
     : `У ${PROVIDER_NAMES[currentProvider]} нет ключа — разбор не запустится.`;
   llmProviderStatus.style.color = ready ? 'var(--accent-green-deep)' : 'var(--accent-red)';
+  if (!providerTabOpened) {
+    providerTabOpened = true;
+    selectProviderTab(currentProvider);
+  }
 }
 
 export async function loadLlmProvider() {
@@ -455,8 +530,9 @@ export async function loadLlmProvider() {
   }
 }
 
-llmProviderSelect.addEventListener('change', async () => {
-  const chosen = llmProviderSelect.value;
+async function makeProviderActive(chosen) {
+  const button = PROVIDER_UI[chosen].button;
+  button.disabled = true;
   try {
     const res = await apiFetch('/api/llm-provider', { method: 'POST', body: { provider: chosen } });
     const data = await res.json();
@@ -464,15 +540,16 @@ llmProviderSelect.addEventListener('change', async () => {
       showProvider(data);
       showToast(`Активный провайдер: ${PROVIDER_NAMES[chosen]}`);
     } else {
-      // отказ (нет ключа Ollama) — переключатель возвращается на прежнего
-      llmProviderSelect.value = currentProvider;
+      // отказ (нет ключа) — метки остаются у прежнего; состояние кнопки
+      // берём заново с сервера, а не угадываем
       showToast(data.detail || 'Не удалось сменить провайдера', true);
+      await loadLlmProvider();
     }
   } catch (e) {
-    llmProviderSelect.value = currentProvider;
+    button.disabled = false;
     showToast('Ошибка сети: ' + e.message, true);
   }
-});
+}
 
 // ==================== OLLAMA CLOUD (15.2) ====================
 // Список моделей — из /api/tags облака ключом тенанта. Не загрузился —
