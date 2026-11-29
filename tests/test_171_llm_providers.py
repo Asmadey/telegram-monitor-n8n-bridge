@@ -1,7 +1,9 @@
 """Реестр LLM-провайдеров: OpenRouter и Ollama Cloud (задача 15.2).
 
-Решение владельца 2026-11-28: на «Интеграции» хранятся два провайдера, над
-ними переключатель «Активный провайдер» — на весь кабинет, включая «Сводку».
+Решение владельца 2026-11-28: на «Интеграции» хранятся два провайдера, и
+активный из них — на весь кабинет, включая «Сводку». С 2026-11-29 (15.2а)
+оба — вкладки одной карточки «ИИ-провайдер», активный выбирается кнопкой
+«Сделать активным» вместо выпадающего списка.
 Ollama пишет только текст; классификация (15.3) всегда идёт через OpenRouter.
 
 Главная ловушка — structured output. OpenRouter его умеет (строгая
@@ -16,6 +18,7 @@ Ollama пишет только текст; классификация (15.3) в�
 
 import json
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
@@ -430,24 +433,203 @@ async def test_default_lister_asks_tags_with_the_bearer_key(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def test_integration_tab_has_the_switch_and_the_ollama_card():
+# Заказ владельца 2026-11-29 (задача 15.2а): провайдеры — ОДНА карточка
+# «ИИ-провайдер» с вкладками OpenRouter | Ollama Cloud. Выпадающего списка
+# «Активный провайдер» больше нет: активный выбирается кнопкой «Сделать
+# активным» во вкладке неактивного провайдера. Вкладка только показывает
+# настройки, провайдера она не меняет.
+
+OPENROUTER_FIELDS = (
+    "openrouterBaseUrl",
+    "openrouterModel",
+    "openrouterModelsDropdown",
+    "refreshModelsBtn",
+    "openrouterApiKey",
+    "toggleApiKeyVisibility",
+    "clearApiKeyBtn",
+    "openrouterKeyStatus",
+    "saveOpenRouterBtn",
+    "testOpenRouterBtn",
+    "openrouterTestResultBox",
+)
+OLLAMA_FIELDS = (
+    "ollamaModel",
+    "ollamaModelsDropdown",
+    "ollamaModelsStatus",
+    "refreshOllamaModelsBtn",
+    "ollamaApiKey",
+    "toggleOllamaKeyVisibility",
+    "clearOllamaKeyBtn",
+    "ollamaKeyStatus",
+    "saveOllamaBtn",
+    "testOllamaBtn",
+    "ollamaTestResultBox",
+)
+# вкладка: (панель, метка «● активен», кнопка «Сделать активным», подсказка)
+PROVIDER_TABS = {
+    "providerTabOpenrouter": (
+        "providerPanelOpenrouter",
+        "openrouterActiveMark",
+        "activateOpenrouterBtn",
+        "activateOpenrouterHint",
+    ),
+    "providerTabOllama": (
+        "providerPanelOllama",
+        "ollamaActiveMark",
+        "activateOllamaBtn",
+        "activateOllamaHint",
+    ),
+}
+
+
+class _Tree(HTMLParser):
+    """Для каждого элемента с id — его атрибуты и id всех предков.
+
+    Подстрочный поиск по разметке не отличает «поле внутри вкладки» от «поле
+    где-то ниже по файлу» — а здесь проверяется именно вложенность.
+    """
+
+    VOID = {"input", "br", "img", "meta", "link", "hr", "source", "area", "wbr"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stack: list[str | None] = []
+        self.attrs: dict[str, dict[str, str | None]] = {}
+        self.ancestors: dict[str, list[str]] = {}
+
+    def _remember(self, attrs: list[tuple[str, str | None]]) -> str | None:
+        found = dict(attrs)
+        own = found.get("id")
+        if own:
+            self.attrs[own] = found
+            self.ancestors[own] = [a for a in self.stack if a]
+        return own
+
+    def handle_starttag(self, tag, attrs):
+        own = self._remember(attrs)
+        if tag not in self.VOID:
+            self.stack.append(own)
+
+    def handle_startendtag(self, tag, attrs):
+        self._remember(attrs)
+
+    def handle_endtag(self, tag):
+        if tag not in self.VOID and self.stack:
+            self.stack.pop()
+
+
+def _tree() -> _Tree:
+    tree = _Tree()
+    tree.feed((STATIC / "index.html").read_text(encoding="utf-8"))
+    return tree
+
+
+def test_the_tree_parser_sees_nesting():
+    """Self-test разборщика: пустой разбор не должен выглядеть как «всё внутри»."""
+    tree = _Tree()
+    tree.feed(
+        '<div id="a"><input id="b"><div id="c"><svg><path d="x"/></svg>'
+        '<span id="d"></span></div></div><p id="e"></p>'
+    )
+    assert tree.ancestors["b"] == ["a"]
+    assert tree.ancestors["d"] == ["a", "c"]
+    assert tree.ancestors["e"] == [], "разборщик не закрыл элементы"
+
+
+def test_providers_live_in_one_card_with_tabs():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    tree = _tree()
+    assert "llmProviderCard" in tree.attrs, "нет общей карточки «ИИ-провайдер»"
+    assert '<div class="card-title">ИИ-провайдер</div>' in html
+    assert "OpenRouter LLM" not in html, "отдельная карточка OpenRouter осталась"
+    assert '<div class="card-title">Ollama Cloud</div>' not in html, (
+        "отдельная карточка Ollama Cloud осталась"
+    )
+    # тумблер «AI Обработка» — в заголовке общей карточки, вне вкладок
+    assert "llmProviderCard" in tree.ancestors["openrouterEnabled"]
+    for panel, *_ in PROVIDER_TABS.values():
+        assert panel not in tree.ancestors["openrouterEnabled"], (
+            "тумблер «AI Обработка» спрятан во вкладку — он общий для провайдеров"
+        )
+    for fields, panel in (
+        (OPENROUTER_FIELDS, "providerPanelOpenrouter"),
+        (OLLAMA_FIELDS, "providerPanelOllama"),
+    ):
+        for field in fields:
+            assert field in tree.attrs, f"нет поля {field}"
+            assert panel in tree.ancestors[field], f"{field} не во вкладке {panel}"
+            assert "llmProviderCard" in tree.ancestors[field]
+
+
+def test_the_dropdown_switch_is_gone():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     js = (STATIC / "js" / "integration.js").read_text(encoding="utf-8")
-    for element in (
-        "llmProviderSelect",
-        "ollamaApiKey",
-        "ollamaModel",
-        "ollamaModelsDropdown",
-        "saveOllamaBtn",
-    ):
-        assert f'id="{element}"' in html, f"нет элемента {element} на «Интеграции»"
-        assert element in js, f"элемент {element} не связан с integration.js"
-    assert "Ollama Cloud" in html
-    assert "Активный провайдер" in html
-    switch = html.index('id="llmProviderSelect"')
-    assert switch < html.index("OpenRouter LLM"), (
-        "переключатель провайдера должен стоять над карточками провайдеров"
+    assert "llmProviderSelect" not in html, "выпадающий список провайдера остался"
+    assert "llmProviderSelect" not in js, "integration.js ищет снятый список"
+    assert "Активный провайдер:" not in html
+
+
+def test_the_tabs_speak_aria():
+    tree = _tree()
+    # разборщик видит элементы с id — у списка вкладок он обязан быть
+    tablists = [i for i, a in tree.attrs.items() if a.get("role") == "tablist"]
+    assert len(tablists) == 1, f"ожидался один role=tablist с id, найдено {tablists}"
+    for tab, (panel, mark, _, _) in PROVIDER_TABS.items():
+        assert tab in tree.attrs, f"нет вкладки {tab}"
+        attrs = tree.attrs[tab]
+        assert attrs.get("role") == "tab", f"{tab}: нет role=tab"
+        assert attrs.get("aria-controls") == panel, f"{tab}: aria-controls мимо панели"
+        assert attrs.get("aria-selected") in ("true", "false"), f"{tab}: aria-selected"
+        assert tablists[0] in tree.ancestors[tab], f"{tab} не внутри role=tablist"
+        assert "llmProviderCard" in tree.ancestors[tab]
+        assert panel in tree.attrs, f"нет панели {panel}"
+        assert tree.attrs[panel].get("role") == "tabpanel", f"{panel}: нет tabpanel"
+        assert tree.attrs[panel].get("aria-labelledby") == tab
+        assert mark in tree.attrs and tab in tree.ancestors[mark], (
+            f"метка {mark} не на вкладке {tab}"
+        )
+    # ровно одна вкладка выбрана в разметке, её панель видна, другая скрыта
+    selected = [t for t in PROVIDER_TABS if tree.attrs[t]["aria-selected"] == "true"]
+    assert len(selected) == 1, f"выбрано вкладок: {selected}"
+    for tab, (panel, *_) in PROVIDER_TABS.items():
+        hidden = "hidden" in tree.attrs[panel]
+        assert hidden is (tab not in selected), f"{panel}: видимость мимо выбора"
+
+
+def test_the_tabs_are_driven_by_integration_js():
+    js = (STATIC / "js" / "integration.js").read_text(encoding="utf-8")
+    css = (STATIC / "css" / "main.css").read_text(encoding="utf-8")
+    for tab, ids in PROVIDER_TABS.items():
+        for element in (tab, *ids):
+            assert element in js, f"{element} не связан с integration.js"
+    assert "aria-selected" in js, "вкладки не переключают aria-selected"
+    assert "ArrowRight" in js and "ArrowLeft" in js, "нет переключения стрелками"
+    assert "tabIndex" in js, "фокус не ходит по вкладкам (roving tabindex)"
+    assert re.search(r"\.provider-tab:focus-visible\s*\{", css), (
+        "фокус вкладки не виден"
     )
+
+
+def test_make_active_button_switches_the_provider():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    js = (STATIC / "js" / "integration.js").read_text(encoding="utf-8")
+    tree = _tree()
+    for panel, _, button, hint in PROVIDER_TABS.values():
+        assert button in tree.attrs, f"нет кнопки {button}"
+        assert panel in tree.ancestors[button], f"{button} не в своей вкладке"
+        assert hint in tree.attrs and panel in tree.ancestors[hint]
+    assert html.count("Сделать активным") >= 2
+    assert html.count("Сначала сохраните ключ") >= 2
+    assert html.count("● активен") >= 2
+    assert "включая «Сводку» и «Комментатор»" in html
+    assert "Проверка постов (d1.2-ultra) всегда идёт через OpenRouter" in html
+    # кнопка неактивна без ключа — по флагам сервера, а не по полю ввода
+    assert "has_openrouter_key" in js and "has_ollama_key" in js
+    assert ".disabled = " in js
+    # переключение — тем же эндпоинтом, с тостом и перерисовкой меток
+    switch = js[js.index("async function makeProviderActive") :][:1500]
+    assert "'/api/llm-provider'" in switch and "method: 'POST'" in switch
+    assert "showToast" in switch and "showProvider" in switch
     for url in ("/api/llm-provider", "/api/ollama/models", "/api/ollama"):
         assert url in js, f"integration.js не обращается к {url}"
 

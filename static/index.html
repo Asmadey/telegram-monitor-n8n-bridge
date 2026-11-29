@@ -341,11 +341,14 @@
         </div>
       </div>
 
-      <!-- ==================== LLM PROVIDER SWITCH (15.2) ==================== -->
+      <!-- ==================== LLM PROVIDER CARD (15.2, 15.2а) ==================== -->
       <!-- Провайдер выбирается на весь кабинет: через него пишется весь текст.
            Тумблер «AI Обработка» живёт здесь же — он включает разбор для
-           любого провайдера, а не только для OpenRouter. -->
-      <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
+           любого провайдера, а не только для OpenRouter.
+           15.2а (заказ владельца 2026-11-29): одна карточка, провайдеры —
+           вкладки. Вкладка только ПОКАЗЫВАЕТ настройки; активного выбирает
+           кнопка «Сделать активным» во вкладке неактивного провайдера. -->
+      <div id="llmProviderCard" class="card u-maxw-800 u-m-0-auto-2xl-auto" >
         <div class="card-header">
           <div class="card-title">ИИ-провайдер</div>
           <div class="u-d-flex u-items-center u-gap-sm">
@@ -357,117 +360,121 @@
           </div>
         </div>
 
-        <div class="form-group u-mb-0">
-          <label for="llmProviderSelect">Активный провайдер:</label>
-          <select id="llmProviderSelect" class="u-bg-canvas-soft">
-            <option value="openrouter">OpenRouter</option>
-            <option value="ollama">Ollama Cloud</option>
-          </select>
-          <p id="llmProviderStatus" class="u-fs-caption u-mt-xs"></p>
-          <p class="u-fs-caption u-c-body-mid u-mt-xs">
-            Через активного провайдера пишется текст во всём кабинете, включая «Сводку». Ollama Cloud не поддерживает строгую JSON-схему ответа: формат держит промпт, а разбор ответа терпим к обёрткам.
-          </p>
+        <!-- Вкладки: roving tabindex, ←/→ (и Home/End) — integration.js. -->
+        <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="ИИ-провайдер">
+          <button type="button" role="tab" id="providerTabOpenrouter" class="provider-tab" data-provider="openrouter" aria-selected="true" aria-controls="providerPanelOpenrouter" tabindex="0">
+            OpenRouter <span id="openrouterActiveMark" class="provider-active-mark" hidden>● активен</span>
+          </button>
+          <button type="button" role="tab" id="providerTabOllama" class="provider-tab" data-provider="ollama" aria-selected="false" aria-controls="providerPanelOllama" tabindex="-1">
+            Ollama Cloud <span id="ollamaActiveMark" class="provider-active-mark" hidden>● активен</span>
+          </button>
         </div>
-      </div>
+        <p id="llmProviderStatus" class="u-fs-caption u-mt-xs"></p>
+        <p class="u-fs-caption u-c-body-mid u-mt-xs u-mb-lg">
+          Через активного провайдера пишется текст во всём кабинете, включая «Сводку» и «Комментатор». Проверка постов (d1.2-ultra) всегда идёт через OpenRouter.
+        </p>
 
-      <!-- ==================== OPENROUTER AI CARD ==================== -->
-      <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
-        <div class="card-header">
-          <div class="card-title">OpenRouter LLM</div>
-        </div>
-
-        <div class="u-d-grid u-gtc-1_25fr-0_85fr u-gap-lg u-items-start u-mb-lg">
-          <div class="form-group u-mb-0" >
-            <label for="openrouterBaseUrl">Base URL (OpenRouter API):</label>
-            <input type="text" id="openrouterBaseUrl" placeholder="https://openrouter.ai/api/v1" value="https://openrouter.ai/api/v1" spellcheck="false">
+        <!-- ==================== ВКЛАДКА OPENROUTER ==================== -->
+        <div role="tabpanel" id="providerPanelOpenrouter" aria-labelledby="providerTabOpenrouter">
+          <div id="activateOpenrouterRow" class="u-d-flex u-gap-sm u-items-center u-mb-lg" hidden>
+            <button type="button" id="activateOpenrouterBtn" class="btn btn-secondary btn-sm" data-provider="openrouter">Сделать активным</button>
+            <span id="activateOpenrouterHint" class="u-fs-caption u-c-body-mid" hidden>Сначала сохраните ключ</span>
           </div>
 
-          <div class="form-group u-mb-0 u-pos-relative" >
-            <label for="openrouterModel">Модель (Model):</label>
+          <div class="u-d-grid u-gtc-1_25fr-0_85fr u-gap-lg u-items-start u-mb-lg">
+            <div class="form-group u-mb-0" >
+              <label for="openrouterBaseUrl">Base URL (OpenRouter API):</label>
+              <input type="text" id="openrouterBaseUrl" placeholder="https://openrouter.ai/api/v1" value="https://openrouter.ai/api/v1" spellcheck="false">
+            </div>
+
+            <div class="form-group u-mb-0 u-pos-relative" >
+              <label for="openrouterModel">Модель (Model):</label>
+              <div class="u-d-flex u-gap-sm u-items-center">
+                <div class="u-pos-relative u-flex-1">
+                  <input type="text" id="openrouterModel" name="openrouter_model" placeholder="Поиск модели (deepseek, claude, gpt)..." value="deepseek/deepseek-v4-flash" spellcheck="false" autocomplete="off" class="u-w-full u-pr-2xl">
+                  <span id="modelDropdownTrigger" title="Показать каталог моделей" class="u-pos-absolute u-right-9 u-top-50pct u-tf-translateY-50pct u-cur-pointer u-c-body-mid u-fs-eyebrow-sm u-us-none">▼</span>
+                
+                  <!-- Autocomplete Dropdown List -->
+                  <div id="openrouterModelsDropdown" class="autocomplete-dropdown u-top-full u-mt-xxs" ></div>
+                </div>
+                <button type="button" id="refreshModelsBtn" class="btn btn-secondary btn-icon-sm u-h-38 u-w-38 u-p-0 u-fsh-0" title="Загрузить актуальный каталог моделей с OpenRouter" >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="openrouterApiKey">API Ключ OpenRouter (sk-or-v1-...):</label>
+            <div class="u-d-flex u-gap-sm">
+              <input type="password" id="openrouterApiKey" name="openrouter_api_key" autocomplete="new-password" placeholder="sk-or-v1-..." spellcheck="false" class="u-flex-1">
+              <button type="button" id="toggleApiKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
+              <button type="button" id="clearApiKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
+            </div>
+            <p id="openrouterKeyStatus" class="u-fs-caption u-mt-xs"></p>
+            <p class="u-fs-caption u-c-body-mid u-mt-xs">
+              Ключ хранится в базе данных в зашифрованном виде. Получить ключ: <a href="https://openrouter.ai/keys" target="_blank" class="u-c-accent-blue-deep u-td-underline">openrouter.ai/keys</a>.
+            </p>
+          </div>
+
+          <div class="u-fs-eyebrow-sm u-c-body-mid u-bg-canvas-soft u-p-sm-md u-rad-xs u-bd-1-solid-hairline u-mb-lg u-lh-1_5">
+            Промпт настраивается индивидуально для каждого источника во вкладке <b>«Источники»</b>.
+          </div>
+
+          <div id="openrouterTestResultBox" hidden class="u-p-md u-bg-canvas-soft u-bd-1-solid-hairline u-rad-sm u-mb-lg">
+            <div class="u-fs-eyebrow-sm u-fw-600 u-tt-uppercase u-c-accent-green-deep u-mb-xs">Ответ модели OpenRouter:</div>
+            <div id="openrouterTestResultText" class="u-fs-body-sm u-c-ink u-ws-pre-wrap u-lh-1_5"></div>
+          </div>
+
+          <div class="u-d-flex u-gap-sm u-mt-sm">
+            <button id="saveOpenRouterBtn" class="btn btn-primary u-flex-1" >Сохранить настройки OpenRouter</button>
+            <button id="testOpenRouterBtn" class="btn btn-secondary">Тест OpenRouter</button>
+          </div>
+        </div>
+
+        <!-- ==================== ВКЛАДКА OLLAMA CLOUD (15.2) ==================== -->
+        <div role="tabpanel" id="providerPanelOllama" aria-labelledby="providerTabOllama" hidden>
+          <div id="activateOllamaRow" class="u-d-flex u-gap-sm u-items-center u-mb-lg" hidden>
+            <button type="button" id="activateOllamaBtn" class="btn btn-secondary btn-sm" data-provider="ollama">Сделать активным</button>
+            <span id="activateOllamaHint" class="u-fs-caption u-c-body-mid" hidden>Сначала сохраните ключ</span>
+          </div>
+
+          <div class="form-group u-pos-relative">
+            <label for="ollamaModel">Модель (Model):</label>
             <div class="u-d-flex u-gap-sm u-items-center">
               <div class="u-pos-relative u-flex-1">
-                <input type="text" id="openrouterModel" name="openrouter_model" placeholder="Поиск модели (deepseek, claude, gpt)..." value="deepseek/deepseek-v4-flash" spellcheck="false" autocomplete="off" class="u-w-full u-pr-2xl">
-                <span id="modelDropdownTrigger" title="Показать каталог моделей" class="u-pos-absolute u-right-9 u-top-50pct u-tf-translateY-50pct u-cur-pointer u-c-body-mid u-fs-eyebrow-sm u-us-none">▼</span>
-                
-                <!-- Autocomplete Dropdown List -->
-                <div id="openrouterModelsDropdown" class="autocomplete-dropdown u-top-full u-mt-xxs" ></div>
+                <input type="text" id="ollamaModel" name="ollama_model" placeholder="Поиск модели или ID вручную (gpt-oss:120b)..." spellcheck="false" autocomplete="off" class="u-w-full">
+                <div id="ollamaModelsDropdown" class="autocomplete-dropdown u-top-full u-mt-xxs" ></div>
               </div>
-              <button type="button" id="refreshModelsBtn" class="btn btn-secondary btn-icon-sm u-h-38 u-w-38 u-p-0 u-fsh-0" title="Загрузить актуальный каталог моделей с OpenRouter" >
+              <button type="button" id="refreshOllamaModelsBtn" class="btn btn-secondary btn-icon-sm u-h-38 u-w-38 u-p-0 u-fsh-0" title="Загрузить список моделей Ollama Cloud" >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
               </button>
             </div>
+            <p id="ollamaModelsStatus" class="u-fs-caption u-c-body-mid u-mt-xs"></p>
           </div>
-        </div>
 
-        <div class="form-group">
-          <label for="openrouterApiKey">API Ключ OpenRouter (sk-or-v1-...):</label>
-          <div class="u-d-flex u-gap-sm">
-            <input type="password" id="openrouterApiKey" name="openrouter_api_key" autocomplete="new-password" placeholder="sk-or-v1-..." spellcheck="false" class="u-flex-1">
-            <button type="button" id="toggleApiKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
-            <button type="button" id="clearApiKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
-          </div>
-          <p id="openrouterKeyStatus" class="u-fs-caption u-mt-xs"></p>
-          <p class="u-fs-caption u-c-body-mid u-mt-xs">
-            Ключ хранится в базе данных в зашифрованном виде. Получить ключ: <a href="https://openrouter.ai/keys" target="_blank" class="u-c-accent-blue-deep u-td-underline">openrouter.ai/keys</a>.
-          </p>
-        </div>
-
-        <div class="u-fs-eyebrow-sm u-c-body-mid u-bg-canvas-soft u-p-sm-md u-rad-xs u-bd-1-solid-hairline u-mb-lg u-lh-1_5">
-          Промпт настраивается индивидуально для каждого источника во вкладке <b>«Источники»</b>.
-        </div>
-
-        <div id="openrouterTestResultBox" hidden class="u-p-md u-bg-canvas-soft u-bd-1-solid-hairline u-rad-sm u-mb-lg">
-          <div class="u-fs-eyebrow-sm u-fw-600 u-tt-uppercase u-c-accent-green-deep u-mb-xs">Ответ модели OpenRouter:</div>
-          <div id="openrouterTestResultText" class="u-fs-body-sm u-c-ink u-ws-pre-wrap u-lh-1_5"></div>
-        </div>
-
-        <div class="u-d-flex u-gap-sm u-mt-sm">
-          <button id="saveOpenRouterBtn" class="btn btn-primary u-flex-1" >Сохранить настройки OpenRouter</button>
-          <button id="testOpenRouterBtn" class="btn btn-secondary">Тест OpenRouter</button>
-        </div>
-      </div>
-
-      <!-- ==================== OLLAMA CLOUD CARD (15.2) ==================== -->
-      <div class="card u-maxw-800 u-m-0-auto-2xl-auto" >
-        <div class="card-header">
-          <div class="card-title">Ollama Cloud</div>
-        </div>
-
-        <div class="form-group u-pos-relative">
-          <label for="ollamaModel">Модель (Model):</label>
-          <div class="u-d-flex u-gap-sm u-items-center">
-            <div class="u-pos-relative u-flex-1">
-              <input type="text" id="ollamaModel" name="ollama_model" placeholder="Поиск модели или ID вручную (gpt-oss:120b)..." spellcheck="false" autocomplete="off" class="u-w-full">
-              <div id="ollamaModelsDropdown" class="autocomplete-dropdown u-top-full u-mt-xxs" ></div>
+          <div class="form-group">
+            <label for="ollamaApiKey">API Ключ Ollama Cloud:</label>
+            <div class="u-d-flex u-gap-sm">
+              <input type="password" id="ollamaApiKey" name="ollama_api_key" autocomplete="new-password" placeholder="Ключ из ollama.com/settings/keys" spellcheck="false" class="u-flex-1">
+              <button type="button" id="toggleOllamaKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
+              <button type="button" id="clearOllamaKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
             </div>
-            <button type="button" id="refreshOllamaModelsBtn" class="btn btn-secondary btn-icon-sm u-h-38 u-w-38 u-p-0 u-fsh-0" title="Загрузить список моделей Ollama Cloud" >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
-            </button>
+            <p id="ollamaKeyStatus" class="u-fs-caption u-mt-xs"></p>
+            <p class="u-fs-caption u-c-body-mid u-mt-xs">
+              Ключ хранится в базе данных в зашифрованном виде. Получить ключ: <a href="https://ollama.com/settings/keys" target="_blank" class="u-c-accent-blue-deep u-td-underline">ollama.com/settings/keys</a>. Ollama пишет только текст; классификация постов всегда идёт через OpenRouter. Строгую JSON-схему ответа облако не поддерживает: формат держит промпт, а разбор ответа терпим к обёрткам.
+            </p>
           </div>
-          <p id="ollamaModelsStatus" class="u-fs-caption u-c-body-mid u-mt-xs"></p>
-        </div>
 
-        <div class="form-group">
-          <label for="ollamaApiKey">API Ключ Ollama Cloud:</label>
-          <div class="u-d-flex u-gap-sm">
-            <input type="password" id="ollamaApiKey" name="ollama_api_key" autocomplete="new-password" placeholder="Ключ из ollama.com/settings/keys" spellcheck="false" class="u-flex-1">
-            <button type="button" id="toggleOllamaKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
-            <button type="button" id="clearOllamaKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
+          <div id="ollamaTestResultBox" hidden class="u-p-md u-bg-canvas-soft u-bd-1-solid-hairline u-rad-sm u-mb-lg">
+            <div class="u-fs-eyebrow-sm u-fw-600 u-tt-uppercase u-c-accent-green-deep u-mb-xs">Ответ модели Ollama Cloud:</div>
+            <div id="ollamaTestResultText" class="u-fs-body-sm u-c-ink u-ws-pre-wrap u-lh-1_5"></div>
           </div>
-          <p id="ollamaKeyStatus" class="u-fs-caption u-mt-xs"></p>
-          <p class="u-fs-caption u-c-body-mid u-mt-xs">
-            Ключ хранится в базе данных в зашифрованном виде. Получить ключ: <a href="https://ollama.com/settings/keys" target="_blank" class="u-c-accent-blue-deep u-td-underline">ollama.com/settings/keys</a>. Ollama пишет только текст; классификация постов всегда идёт через OpenRouter.
-          </p>
-        </div>
 
-        <div id="ollamaTestResultBox" hidden class="u-p-md u-bg-canvas-soft u-bd-1-solid-hairline u-rad-sm u-mb-lg">
-          <div class="u-fs-eyebrow-sm u-fw-600 u-tt-uppercase u-c-accent-green-deep u-mb-xs">Ответ модели Ollama Cloud:</div>
-          <div id="ollamaTestResultText" class="u-fs-body-sm u-c-ink u-ws-pre-wrap u-lh-1_5"></div>
-        </div>
-
-        <div class="u-d-flex u-gap-sm u-mt-sm">
-          <button id="saveOllamaBtn" class="btn btn-primary u-flex-1" >Сохранить настройки Ollama</button>
-          <button id="testOllamaBtn" class="btn btn-secondary">Тест Ollama</button>
+          <div class="u-d-flex u-gap-sm u-mt-sm">
+            <button id="saveOllamaBtn" class="btn btn-primary u-flex-1" >Сохранить настройки Ollama</button>
+            <button id="testOllamaBtn" class="btn btn-secondary">Тест Ollama</button>
+          </div>
         </div>
       </div>
 

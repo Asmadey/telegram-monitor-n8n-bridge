@@ -278,6 +278,57 @@
       color: var(--on-primary);
     }
 
+    /* Вкладки провайдера ИИ (15.2а): сегментированный переключатель внутри
+       карточки «ИИ-провайдер». Не .tab-btn: те кнопки ловит переключатель
+       разделов в main.js, и вкладка провайдера увела бы со страницы. */
+    .provider-tabs {
+      display: inline-flex;
+      gap: var(--space-xxs);
+      padding: var(--space-xxs);
+      background: var(--canvas-soft);
+      border: 1px solid var(--hairline);
+      border-radius: var(--rounded-sm);
+    }
+
+    .provider-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-sm);
+      padding: var(--space-xs) var(--space-md);
+      font-family: inherit;
+      font-size: var(--text-body-sm);
+      font-weight: 500;
+      color: var(--body-mid);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--rounded-xs);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .provider-tab:hover {
+      color: var(--ink);
+    }
+
+    .provider-tab[aria-selected="true"] {
+      background: var(--canvas);
+      color: var(--ink);
+      border-color: var(--hairline);
+      box-shadow: var(--shadow-layered-sm);
+    }
+
+    .provider-tab:focus-visible {
+      outline: 2px solid var(--accent-blue-info);
+      outline-offset: 1px;
+    }
+
+    .provider-active-mark {
+      font-size: var(--text-eyebrow-sm);
+      font-weight: 600;
+      color: var(--accent-green-deep);
+    }
+
     .btn-icon-sm {
       display: inline-flex;
       align-items: center;
