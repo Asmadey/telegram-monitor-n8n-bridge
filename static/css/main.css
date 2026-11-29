@@ -141,6 +141,9 @@
 
     /* Header Nav */
     header {
+      position: sticky;
+      top: var(--space-3xl);
+      z-index: 20;
       display: flex;
       justify-content: space-between;
       align-items: center;
