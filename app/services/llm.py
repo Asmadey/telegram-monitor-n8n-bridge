@@ -417,6 +417,23 @@ def active_model(integration: Integration) -> str:
     return integration.openrouter_model
 
 
+PROVIDER_NAMES = {"openrouter": "OpenRouter", "ollama": "Ollama Cloud"}
+
+
+def model_provider(model: str | None, stored: str | None = None) -> str | None:
+    """Провайдер, для которого выбрана модель источника (15.14).
+
+    Сохранённый — главнее: у Ollama бывают имена со слешем. Строка до 15.14
+    провайдера не знает — он выводится по форме ID: у OpenRouter ID всегда
+    `vendor/model`, у Ollama — `name:tag` без слеша. Модели нет — None.
+    """
+    if not (model or "").strip():
+        return None
+    if stored in LLM_PROVIDERS:
+        return stored
+    return "openrouter" if "/" in (model or "") else "ollama"
+
+
 def active_api_key(integration: Integration, secrets: dict[str, str]) -> str:
     """Расшифрованный ключ активного провайдера (пустая строка — ключа нет)."""
     name = (

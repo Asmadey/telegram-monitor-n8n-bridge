@@ -302,6 +302,8 @@ class ReplyPipeline:
             return Step()
         if writer is None:
             return await self._fail(run, problem)
+        if writer.note:
+            run.notes.append(writer.note)
 
         try:
             draft = await compose(

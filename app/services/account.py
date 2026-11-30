@@ -105,6 +105,7 @@ async def export_account(db, user: User) -> dict:
             "precheck_enabled": row.precheck_enabled,
             "skip_categories": row.skip_categories,
             "writer_model": row.writer_model,
+            "writer_provider": row.writer_provider,
             "writer_prompt": row.writer_prompt,
             "daily_limit": row.daily_limit,
             "delay_min_seconds": row.delay_min_seconds,

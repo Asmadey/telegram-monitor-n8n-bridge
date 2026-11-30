@@ -37,6 +37,7 @@ import datetime
 import html
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,13 +54,7 @@ from app.services.alerts import alert_owner
 from app.services.content_guard import forbidden_content
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
-from app.services.llm import (
-    _add_tokens,
-    active_api_key,
-    active_model,
-    active_provider,
-    llm_caller_for,
-)
+from app.services.llm import _add_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +312,52 @@ async def notify_approval(db, entry: CommentLog) -> None:
         return
     if previous is not None and previous != message_id:
         await _strip_buttons(chat, previous)
+    entry.bot_message_id = message_id
+    await db.commit()
+
+
+# Причина сбоя автора — одной строкой и без адресов: «for url '…'» и «For more
+# information check: …» у httpx владельцу ничего не скажут.
+_URL_TAIL = re.compile(r"\s*for url '[^']*'|\s*For more information check:\s*\S+")
+_URL = re.compile(r"https?://\S+")
+FAILURE_SHOWN = 300
+
+
+def failure_text(entry: CommentLog, reason: str) -> str:
+    """«Черновик не готов»: канал, ссылка на пост, причина. Без кнопок —
+    отправлять нечего. Всё внешнее экранируется: это HTML для Telegram."""
+    esc = html.escape
+    line = _URL.sub("", _URL_TAIL.sub("", " ".join(str(reason).split()))).strip()
+    if len(line) > FAILURE_SHOWN:
+        line = line[:FAILURE_SHOWN] + "…"
+    lines = [
+        "<b>Черновик не готов</b>",
+        f"Канал: <b>{esc(entry.chat_title or 'канал')}</b>",
+    ]
+    if entry.post_url:
+        lines.append(f'<a href="{esc(entry.post_url)}">Открыть пост</a>')
+    lines.append(f"Причина: {esc(line or 'автор не ответил')}")
+    return "\n".join(lines)
+
+
+async def notify_draft_failed(db, entry: CommentLog, reason: str) -> None:
+    """Сообщить владельцу, что автор не написал черновик (15.14).
+
+    Режим «С подтверждением» иначе молчит: строка уходит в `error`, а
+    владелец ждёт сообщения с кнопками. Одно сообщение на строку: его id
+    ложится в `bot_message_id`, и повторный вызов ничего не шлёт. Нет бота —
+    как раньше, только журнал.
+    """
+    if entry.bot_message_id is not None:
+        return
+    chat, _problem = await bot_chat(db, entry.user_id)
+    if chat is None:
+        return
+    try:
+        message_id = await _send(chat, failure_text(entry, reason))
+    except bot_api.BotApiError as exc:
+        logger.warning("сообщение о сбое черновика не ушло: %s", exc)
+        return
     entry.bot_message_id = message_id
     await db.commit()
 
@@ -682,17 +723,12 @@ class CommenterBot:
             _ask,
             _reason,
             parse_draft,
+            resolve_writer,
         )
 
         repo = TenantRepo(db, entry.user_id)
         integration = await _integration(db, entry.user_id)
-        if integration is None or not integration.openrouter_enabled:
-            raise AuthorFailure("обработка ИИ выключена на вкладке «Интеграции»")
-        secrets = integration_secrets(integration)
-        provider = active_provider(integration)
-        if not active_api_key(integration, secrets):
-            name = "Ollama" if provider == "ollama" else "OpenRouter"
-            raise AuthorFailure(f"нет ключа {name} на вкладке «Интеграции»")
+        secrets = integration_secrets(integration) if integration else {}
         settings = source = None
         if entry.monitor_id is not None:
             settings = (
@@ -714,8 +750,14 @@ class CommenterBot:
         else:
             head = ((settings.writer_prompt if settings else "") or "").strip()
             head = head or DEFAULT_WRITER_PROMPT
-        model = ((settings.writer_model if settings else "") or "").strip()
-        caller = llm_caller or llm_caller_for(integration, secrets)
+        # тот же выбор модели, что у комментария и ответа (15.14): модель
+        # источника — только для её провайдера, иначе модель кабинета
+        writer, problem = resolve_writer(integration, settings, secrets, llm_caller)
+        if writer is None:
+            raise AuthorFailure(problem)
+        if writer.note and writer.note not in (entry.error or ""):
+            _note(entry, writer.note)
+        provider, caller = writer.provider, writer.caller
         content = {
             "канал": entry.chat_title or "",
             "суть поста": entry.post_summary or "",
@@ -725,7 +767,7 @@ class CommenterBot:
         content["черновик"] = entry.comment_text or ""
         content["указание владельца"] = instruction
         payload: dict[str, Any] = {
-            "model": model or active_model(integration),
+            "model": writer.model,
             "messages": [
                 {
                     "role": "system",

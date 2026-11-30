@@ -294,6 +294,7 @@ export function linkifyDetails(details, links) {
 // увидит в нужном состоянии формы (урок 13.7).
 
 const MODE_LABELS = { auto: 'Авто', approve: 'С подтверждением' };
+const PROVIDER_NAMES = { openrouter: 'OpenRouter', ollama: 'Ollama Cloud' };
 const COMMENT_KIND_LABELS = { comment: 'комментарий', reply: 'ответ' };
 const COMMENT_STATUS_LABELS = {
   skipped: 'пропущен',
@@ -373,6 +374,10 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
     ? s.skip_categories
     : (d.skip_categories || '');
   const listId = `cf-${scope}-models`;
+  // Модель источника хранится с провайдером, для которого выбрана (15.14):
+  // у другого провайдера работает модель кабинета, и форма об этом говорит.
+  const modelFor = s.writer_model ? (s.writer_provider || '') : '';
+  const modelMismatch = Boolean(modelFor && d.active_provider && modelFor !== d.active_provider);
   return html`
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Режим</span>
@@ -394,9 +399,10 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
     ${precheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0">${(can.precheck && can.precheck.hint) || ''}</p>`)}
     ${raw(pencilField('skip_categories', 'Категории пропуска', categories, hints.skip_categories || '', 4))}
     <div class="form-group">
-      <span class="u-fs-caption u-fw-500 u-c-ink">Модель автора</span>
-      <input type="text" data-cf="writer_model" list="${listId}" value="${s.writer_model || ''}" placeholder="Пусто — модель кабинета" spellcheck="false" class="u-mt-xs">
-      <datalist id="${listId}" data-models></datalist>
+      <span class="u-fs-caption u-fw-500 u-c-ink">Модель автора</span>${modelFor ? raw(html` <span class="u-fs-caption u-c-body-mid" data-model-provider>· ${PROVIDER_NAMES[modelFor] || modelFor}</span>`) : ''}
+      <input type="text" data-cf="writer_model" data-saved="${s.writer_model || ''}" list="${listId}" value="${s.writer_model || ''}" placeholder="Пусто — модель кабинета" spellcheck="false" class="u-mt-xs">
+      <datalist id="${listId}" data-models data-provider="${d.active_provider || ''}"></datalist>
+      ${modelMismatch ? raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">Активен другой провайдер — будет использована модель кабинета.</p>`) : ''}
       <p class="u-fs-caption u-c-body-mid u-mt-xs">${hints.writer_model || 'Пусто — модель кабинета.'} Список — модели активного провайдера, начните вводить для поиска; ID можно вписать вручную.</p>
     </div>
     ${raw(pencilField('writer_prompt', 'Промпт автора', s.writer_prompt || d.writer_prompt || '', hints.writer_prompt || '', 6))}

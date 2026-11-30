@@ -75,11 +75,13 @@ from app.services.findings import _first_json_block
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log, redact
 from app.services.llm import (
+    PROVIDER_NAMES,
     _add_tokens,
     active_api_key,
     active_model,
     active_provider,
     llm_caller_for,
+    model_provider,
 )
 
 logger = logging.getLogger(__name__)
@@ -396,6 +398,15 @@ async def notify_approval(db, entry: CommentLog) -> None:
     await send(db, entry)
 
 
+async def notify_draft_failed(db, entry: CommentLog, reason: str) -> None:
+    """«Черновик не готов» владельцу в бот (15.14): режим «С
+    подтверждением», автор не написал текст. Импорт внутри — по той же
+    причине, что у `notify_approval`."""
+    from app.services.commenter_bot import notify_draft_failed as send
+
+    await send(db, entry, reason)
+
+
 # --------------------------------------------------------------------------
 # Конвейер
 # --------------------------------------------------------------------------
@@ -415,25 +426,44 @@ class _Writer:
     provider: str
     model: str
     caller: Callable[[dict], Awaitable[tuple[str, int]]]
+    # пометка для журнала строки: модель источника не подошла активному
+    # провайдеру и заменена моделью кабинета (15.14)
+    note: str = ""
 
 
 def resolve_writer(
     integration: Integration | None,
-    settings: CommenterSettings,
+    settings: CommenterSettings | None,
     secrets: dict[str, str],
     llm_caller=None,
 ) -> tuple[_Writer | None, str]:
     """Автор источника — провайдер, модель, вызов — или причина, почему его
-    нет. Общий для комментария (15.8) и ответа на ответ (15.10)."""
+    нет. Единственное место выбора: комментарий (15.8), ответ на ответ (15.10)
+    и «Изменить» в боте (15.9).
+
+    Модель источника берётся, только если выбрана для активного провайдера
+    (15.14): ID OpenRouter облаку Ollama непонятен, и наоборот — автор падал
+    с 404. Иначе — модель кабинета активного провайдера и пометка в журнал.
+    """
     if integration is None or not integration.openrouter_enabled:
         return None, "обработка ИИ выключена на вкладке «Интеграции»"
     provider = active_provider(integration)
     if not active_api_key(integration, secrets):
         name = "Ollama" if provider == "ollama" else "OpenRouter"
         return None, f"нет ключа {name} на вкладке «Интеграции»"
-    model = (settings.writer_model or "").strip() or active_model(integration)
+    cabinet = active_model(integration)
+    own = ((settings.writer_model if settings else "") or "").strip()
+    chosen_for = model_provider(own, settings.writer_provider if settings else None)
+    model, note = cabinet, ""
+    if own and chosen_for == provider:
+        model = own
+    elif own and chosen_for is not None:
+        note = (
+            f"модель источника {own} выбрана для {PROVIDER_NAMES[chosen_for]}, "
+            f"активен {PROVIDER_NAMES[provider]} — взята модель кабинета {cabinet}"
+        )
     caller = llm_caller or llm_caller_for(integration, secrets)
-    return _Writer(provider=provider, model=model, caller=caller), ""
+    return _Writer(provider=provider, model=model, caller=caller, note=note), ""
 
 
 @dataclass
@@ -518,12 +548,16 @@ class CommenterPipeline:
         classify: Callable[..., Awaitable[Verdict | None]] = classify_post,
         alert=alert_owner,
         notify: Callable[[Any, CommentLog], Awaitable[None]] = notify_approval,
+        notify_failed: Callable[
+            [Any, CommentLog, str], Awaitable[None]
+        ] = notify_draft_failed,
         author_timeout: float = AUTHOR_TIMEOUT,
         rng=None,
     ):
         self.classify = classify
         self.alert = alert
         self.notify = notify
+        self.notify_failed = notify_failed
         self.author_timeout = author_timeout
         self.rng = rng
 
@@ -674,7 +708,7 @@ class CommenterPipeline:
             logger.info("Комментатор: пост %s уже в журнале", run.post_id)
             return Step()
         if writer is None:
-            return await self._fail(run, problem, event=EVENT_ERROR)
+            return await self._draft_failed(run, problem)
         run.writer = writer
 
         if await self._precheck(run):
@@ -686,10 +720,8 @@ class CommenterPipeline:
         try:
             draft = await self._compose(run, can_skip=True)
         except AuthorFailure as failure:
-            return await self._fail(
-                run,
-                f"автор не написал комментарий: {failure.reason}",
-                event=EVENT_ERROR,
+            return await self._draft_failed(
+                run, f"автор не написал комментарий: {failure.reason}"
             )
         entry.post_summary = draft.summary or None
         if draft.skip:
@@ -729,9 +761,12 @@ class CommenterPipeline:
         return run.secrets
 
     def _writer(self, run: _Run) -> tuple[_Writer | None, str]:
-        return resolve_writer(
+        writer, problem = resolve_writer(
             run.integration, run.settings, self._secrets(run), run.llm_caller
         )
+        if writer is not None and writer.note and writer.note not in run.notes:
+            run.notes.append(writer.note)
+        return writer, problem
 
     async def _precheck(self, run: _Run) -> bool:
         """Проверка d1.2-ultra. True — пост пропущен (строка закрыта)."""
@@ -901,7 +936,7 @@ class CommenterPipeline:
         writer, problem = self._writer(run)
         if writer is None:
             # без автора заготовка навсегда осталась бы заготовкой
-            return await self._fail(run, problem, event=EVENT_ERROR)
+            return await self._draft_failed(run, problem)
         run.writer = writer
         placeholder = (run.channel.placeholder_text or "").strip()
         if not placeholder:
@@ -1036,6 +1071,19 @@ class CommenterPipeline:
         await self._finish(run)
         await self._log(run, event, f"Ошибка: {reason}", "ERROR")
         return Step()
+
+    async def _draft_failed(self, run: _Run, reason: str) -> Step:
+        """Автор не написал черновик: строка — `error`. В режиме «С
+        подтверждением» владелец ждёт сообщения в боте — без него о сбое он
+        не узнал бы вовсе (прод, 2026-11-30); в «Авто» — только журнал."""
+        step = await self._fail(run, reason, event=EVENT_ERROR)
+        entry = run.entry
+        if entry is not None and run.settings.mode != "auto":
+            try:
+                await self.notify_failed(run.db, entry, reason)
+            except Exception as exc:  # noqa: BLE001 — исход уже записан
+                logger.warning("сообщение о сбое черновика не ушло: %s", _reason(exc))
+        return step
 
     async def _not_replaced(self, run: _Run, reason: str) -> Step:
         entry = run.entry

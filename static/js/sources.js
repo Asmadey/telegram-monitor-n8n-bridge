@@ -113,8 +113,12 @@ async function fillModelList(container) {
   const list = container.querySelector('[data-models]');
   if (!list) return;
   try {
-    const provider = await apiGet('/api/llm-provider');
-    const name = provider.ok ? (await provider.json()).provider : 'openrouter';
+    let name = list.dataset.provider;
+    if (!name) {
+      const provider = await apiGet('/api/llm-provider');
+      name = provider.ok ? (await provider.json()).provider : 'openrouter';
+      list.dataset.provider = name;
+    }
     const res = await apiGet(name === 'ollama' ? '/api/ollama/models' : '/api/openrouter/models');
     if (!res.ok) return;
     const data = await res.json();
@@ -151,11 +155,10 @@ function collectCommenterFields(container) {
     return value;
   };
   const mode = container.querySelector('[data-cf="mode"]:checked');
-  return {
+  const fields = {
     mode: mode ? mode.value : 'auto',
     precheck_enabled: field('precheck_enabled').checked,
     skip_categories: field('skip_categories').value,
-    writer_model: field('writer_model').value.trim(),
     writer_prompt: field('writer_prompt').value,
     daily_limit: number('daily_limit'),
     delay_min_seconds: number('delay_min_seconds'),
@@ -163,6 +166,17 @@ function collectCommenterFields(container) {
     replies_enabled: field('replies_enabled').checked,
     replies_prompt: field('replies_prompt').value,
   };
+  // Модель уходит только изменённой и вместе с провайдером, чей список
+  // показан (15.14). Неизменённая не шлётся: иначе сохранение формы при
+  // другом активном провайдере перепривязало бы её к чужому провайдеру.
+  const model = field('writer_model');
+  const value = model.value.trim();
+  if (value !== (model.dataset.saved || '')) {
+    fields.writer_model = value;
+    const list = container.querySelector('[data-models]');
+    if (list && list.dataset.provider) fields.writer_provider = list.dataset.provider;
+  }
+  return fields;
 }
 
 closeAddSourceBtn.addEventListener('click', closeAddSourceDrawer);
