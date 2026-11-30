@@ -147,6 +147,19 @@ class CommenterFields(BaseModel):
     replies_prompt: str | None = None
 
 
+class ChannelCreate(BaseModel):
+    chat_target: str = Field(min_length=1, max_length=255)
+    limit: int = Field(default=20, ge=1, le=200)
+    offset_hours: int = Field(default=24, ge=1, le=720)
+    extract_prompt: str = ""
+    # Ноль — без потолка (13.5).
+    token_limit: int = Field(default=0, ge=0, le=MAX_CHANNEL_TOKEN_LIMIT)
+    # Способ публикации Комментатора (15.5/15.6). None — «не прислано»: у
+    # Сводки присланное поле отвергается, а не молча теряется.
+    publish_way: Literal["ready", "placeholder"] | None = None
+    placeholder_text: str | None = Field(default=None, max_length=MAX_PLACEHOLDER_CHARS)
+
+
 class SourceCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     action_kind: Literal["digest", "commenter"] = "digest"
@@ -162,6 +175,10 @@ class SourceCreate(BaseModel):
     is_active: bool = True
 
 
+class SourceCreateWithChannel(SourceCreate):
+    initial_channel: ChannelCreate
+
+
 class SourceUpdate(BaseModel):
     title: str | None = None
     # Принимается только чтобы отвергнуть: молча проигнорированное поле клиент
@@ -173,19 +190,6 @@ class SourceUpdate(BaseModel):
     html_markup: bool | None = None
     stop_words: str | None = None
     is_active: bool | None = None
-
-
-class ChannelCreate(BaseModel):
-    chat_target: str = Field(min_length=1, max_length=255)
-    limit: int = Field(default=20, ge=1, le=200)
-    offset_hours: int = Field(default=24, ge=1, le=720)
-    extract_prompt: str = ""
-    # Ноль — без потолка (13.5).
-    token_limit: int = Field(default=0, ge=0, le=MAX_CHANNEL_TOKEN_LIMIT)
-    # Способ публикации Комментатора (15.5/15.6). None — «не прислано»: у
-    # Сводки присланное поле отвергается, а не молча теряется.
-    publish_way: Literal["ready", "placeholder"] | None = None
-    placeholder_text: str | None = Field(default=None, max_length=MAX_PLACEHOLDER_CHARS)
 
 
 class ChannelUpdate(BaseModel):
@@ -525,6 +529,19 @@ async def list_sources(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
 async def create_source(
     req: SourceCreate, repo: TenantRepo = Depends(get_tenant_repo)
 ) -> dict:
+    return await _create_source(req, repo)
+
+
+@router.post("/api/sources/with-channel", status_code=201)
+async def create_source_with_channel(
+    req: SourceCreateWithChannel, repo: TenantRepo = Depends(get_tenant_repo)
+) -> dict:
+    return await _create_source(req, repo, req.initial_channel)
+
+
+async def _create_source(
+    req: SourceCreate, repo: TenantRepo, initial_channel: ChannelCreate | None = None
+) -> dict:
     settings: CommenterSettings | None = None
     if req.action_kind == KIND_COMMENTER:
         # Проверка — ДО записи: отвергнутые настройки не оставляют источника.
@@ -553,14 +570,25 @@ async def create_source(
         is_active=req.is_active,
     )
     repo.db.add(source)
+    if settings is not None or initial_channel is not None:
+        await repo.db.flush()
     if settings is not None:
         # Источник и его настройки — одной транзакцией: Комментатор без строки
         # настроек конвейер не обслуживает вовсе.
-        await repo.db.flush()
         settings.monitor_id = source.id
         repo.db.add(settings)
-    await repo.db.commit()
+    channels: list[MonitorChannel] = []
+    if initial_channel is not None:
+        channel = _new_channel(source, initial_channel, position=0)
+        channels.append(channel)
+        repo.db.add(channel)
+    if channels and source.action_kind == KIND_COMMENTER:
+        await _queue_check(repo, source)
+    else:
+        await repo.db.commit()
     await repo.db.refresh(source)
+    for channel in channels:
+        await repo.db.refresh(channel)
     if settings is not None:
         await repo.db.refresh(settings)
     await add_log(
@@ -571,7 +599,7 @@ async def create_source(
         "SUCCESS",
         chat_title=source.title,
     )
-    return _source_card(source, [], {}, settings)
+    return _source_card(source, channels, {}, settings)
 
 
 @router.patch("/api/sources/{public_id}")
@@ -720,6 +748,41 @@ async def delete_source(
     return {"status": "deleted", "public_id": public_id}
 
 
+def _new_channel(source: Monitor, req: ChannelCreate, position: int) -> MonitorChannel:
+    prompt = _check_prompt(req.extract_prompt, "Промпт извлечения")
+    # Сохраняем адрес в том виде, в котором его ввели. Нормализация нужна
+    # для сравнения и разрешения канала в воркере.
+    target = req.chat_target.strip()
+    if not normalize_channel_target(target):
+        raise HTTPException(status_code=400, detail="Укажите ссылку на канал")
+
+    publish = _check_publish(
+        source, req.publish_way, req.placeholder_text, ("ready", "")
+    )
+    commenter = source.action_kind == KIND_COMMENTER
+
+    channel = MonitorChannel(
+        monitor_id=source.id,
+        user_id=source.user_id,
+        chat_target=target,
+        chat_title=target.lstrip("@"),
+        chat_username=None,
+        chat_id=None,
+        limit_count=req.limit,
+        offset_hours=req.offset_hours,
+        extract_prompt=prompt,
+        token_limit=req.token_limit,
+        position=position,
+        # Канал Комментатора включает только проверка (15.6): web в Telegram
+        # не ходит и годность канала проверить не может, а неподходящий
+        # включённый канал молчал бы без причины.
+        is_active=not commenter,
+    )
+    if publish is not None:
+        channel.publish_way, channel.placeholder_text = publish
+    return channel
+
+
 @router.post("/api/sources/{public_id}/channels", status_code=201)
 async def add_channel(
     public_id: str,
@@ -745,49 +808,20 @@ async def add_channel(
             detail=f"В источнике уже {MAX_CHANNELS} каналов — это потолок: "
             "каждый канал стоит отдельного запроса к модели",
         )
-    prompt = _check_prompt(req.extract_prompt, "Промпт извлечения")
-    # Адрес хранится КАК ВВЕДЁН: человек должен узнавать в списке то, что
-    # набрал. Приведение к виду для `get_entity` — забота разрешения канала
-    # (там же и числовой id, который Telethon не понимает строкой).
-    target = req.chat_target.strip()
-
+    channel = _new_channel(source, req, position=len(existing))
     # Сравнение по нормализованному адресу, а не по строке. Буквальное `==`
     # пропускало `@name` рядом с `t.me/name`: Telegram разрешает их в один
     # чат, и ограничение `(monitor_id, chat_id)` стреляло уже на ПРОГОНЕ,
     # унося с собой весь источник (найдено владельцем 2026-09-13).
-    key = normalize_channel_target(target)
+    key = normalize_channel_target(channel.chat_target)
     if any(normalize_channel_target(c.chat_target) == key for c in existing):
         raise HTTPException(
             status_code=409,
             detail="Этот канал уже есть в источнике: он опрашивался бы дважды",
         )
 
-    publish = _check_publish(
-        source, req.publish_way, req.placeholder_text, ("ready", "")
-    )
-    commenter = source.action_kind == KIND_COMMENTER
-
-    channel = MonitorChannel(
-        monitor_id=source.id,
-        user_id=repo.user_id,
-        chat_target=target,
-        chat_title=target.lstrip("@"),
-        chat_username=None,
-        chat_id=None,
-        limit_count=req.limit,
-        offset_hours=req.offset_hours,
-        extract_prompt=prompt,
-        token_limit=req.token_limit,
-        position=len(existing),
-        # Канал Комментатора включает только проверка (15.6): web в Telegram
-        # не ходит и годность канала проверить не может, а неподходящий
-        # включённый канал молчал бы без причины.
-        is_active=not commenter,
-    )
-    if publish is not None:
-        channel.publish_way, channel.placeholder_text = publish
     repo.db.add(channel)
-    if commenter:
+    if source.action_kind == KIND_COMMENTER:
         # Задача и канал — одной транзакцией: канал без поставленной
         # проверки остался бы выключенным без всякой причины.
         await _queue_check(repo, source)

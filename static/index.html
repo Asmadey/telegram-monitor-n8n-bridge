@@ -227,6 +227,13 @@
             <label for="sourceTitle">Название источника:</label>
             <input type="text" id="sourceTitle" placeholder="Вакансии продаж" required spellcheck="false">
           </div>
+          <div class="form-group">
+            <label for="digestInitialChannel">Канал (необязательно):</label>
+            <div class="u-d-flex u-gap-sm u-items-flex-end">
+              <input type="text" id="digestInitialChannel" class="u-minw-0" name="initialChannel" placeholder="@channel или https://t.me/..." maxlength="255" spellcheck="false">
+              <button class="btn btn-secondary btn-field u-ws-nowrap" type="button" data-dialog-input="digestInitialChannel">Из диалогов</button>
+            </div>
+          </div>
           <div class="form-row">
             <div class="form-group">
               <label for="sourceInterval">Интервал опроса:</label>
@@ -280,6 +287,13 @@
           <div class="form-group">
             <label for="commenterTitle">Название источника:</label>
             <input type="text" id="commenterTitle" placeholder="Комментарии в каналах про ИИ" required spellcheck="false">
+          </div>
+          <div class="form-group">
+            <label for="commenterInitialChannel">Канал (необязательно):</label>
+            <div class="u-d-flex u-gap-sm u-items-flex-end">
+              <input type="text" id="commenterInitialChannel" class="u-minw-0" name="initialChannel" placeholder="@channel или https://t.me/..." maxlength="255" spellcheck="false">
+              <button class="btn btn-secondary btn-field u-ws-nowrap" type="button" data-dialog-input="commenterInitialChannel">Из диалогов</button>
+            </div>
           </div>
           <!-- Поля Комментатора строит commenterFieldsMarkup (render.js) -->
           <div id="addCommenterFields"></div>
@@ -667,7 +681,7 @@
               <label for="newChannelTarget">Добавить канал:</label>
               <input type="text" id="newChannelTarget" placeholder="@channel или https://t.me/..." spellcheck="false">
             </div>
-            <button id="openDialogsModalBtn" class="btn btn-secondary btn-field" type="button">Из диалогов</button>
+            <button id="openDialogsModalBtn" data-dialog-input="newChannelTarget" class="btn btn-secondary btn-field" type="button">Из диалогов</button>
             <button id="addChannelBtn" class="btn btn-secondary btn-field" type="button">+ Добавить</button>
           </div>
         </div>
