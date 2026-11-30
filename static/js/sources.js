@@ -298,68 +298,59 @@ export function refreshSourceTimers() {
   });
 }
 
-addSourceForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const title = document.getElementById('sourceTitle').value.trim();
-  if (!title) return;
+async function saveNewSource(form, titleInput, body) {
+  const title = titleInput.value.trim();
+  const button = form.querySelector('button[type="submit"]');
+  if (!title || button.disabled) return;
+  const channelInput = form.elements.namedItem('initialChannel');
+  const target = channelInput.value.trim();
+  // Отдельный маршрут нужен при независимой выкладке фронтенда и API:
+  // старая версия API приняла бы обычный запрос и проигнорировала канал.
+  const endpoint = target ? '/api/sources/with-channel' : '/api/sources';
+  const initialChannel = target ? { initial_channel: { chat_target: target } } : {};
+  button.disabled = true;
   try {
-    const res = await apiFetch('/api/sources', {
+    const res = await apiFetch(endpoint, {
       method: 'POST',
-      body: {
-        title,
-        interval_minutes: parseInt(document.getElementById('sourceInterval').value, 10),
-        stop_words: document.getElementById('sourceStopWords').value,
-        answer_prompt: document.getElementById('sourceAnswerPrompt').value,
-        assembly_mode: document.getElementById('sourceAssemblyMode').value,
-        html_markup: document.getElementById('sourceHtmlMarkup').checked,
-      },
+      body: { title, ...body, ...initialChannel },
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.detail || 'Не удалось создать источник');
-    }
     const created = await res.json();
-    document.getElementById('sourceTitle').value = '';
+    if (!res.ok) {
+      throw new Error(typeof created.detail === 'string' && res.status !== 404
+        ? created.detail : 'Не удалось создать источник');
+    }
+    titleInput.value = '';
+    channelInput.value = '';
+    if (form === addCommenterForm) document.getElementById('commenterStopWords').value = '';
     closeAddSourceDrawer();
-    showToast(`Источник «${created.title}» создан — добавьте в него каналы`);
+    showToast(`Источник «${created.title}» создан`);
     await loadSources();
-    openSourceModal(created.public_id);
   } catch (e) {
     showToast(e.message, true);
+  } finally {
+    button.disabled = false;
   }
+}
+
+addSourceForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void saveNewSource(addSourceForm, document.getElementById('sourceTitle'), {
+    interval_minutes: parseInt(document.getElementById('sourceInterval').value, 10),
+    stop_words: document.getElementById('sourceStopWords').value,
+    answer_prompt: document.getElementById('sourceAnswerPrompt').value,
+    assembly_mode: document.getElementById('sourceAssemblyMode').value,
+    html_markup: document.getElementById('sourceHtmlMarkup').checked,
+  });
 });
 
-// Комментатор создаётся ОДНИМ запросом вместе с настройками: отказ второго
-// запроса оставил бы созданный источник с умолчаниями, а на экране — ошибку.
-addCommenterForm.addEventListener('submit', async (event) => {
+addCommenterForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  const titleInput = document.getElementById('commenterTitle');
-  const title = titleInput.value.trim();
-  if (!title) return;
-  try {
-    const res = await apiFetch('/api/sources', {
-      method: 'POST',
-      body: {
-        title,
-        action_kind: 'commenter',
-        stop_words: document.getElementById('commenterStopWords').value,
-        commenter: collectCommenterFields(addCommenterFields),
-      },
-    });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.detail || 'Не удалось создать источник');
-    }
-    const created = await res.json();
-    titleInput.value = '';
-    document.getElementById('commenterStopWords').value = '';
-    closeAddSourceDrawer();
-    showToast(`Источник «${created.title}» создан — добавьте в него каналы`);
-    await loadSources();
-    openSourceModal(created.public_id);
-  } catch (e) {
-    showToast(e.message, true);
-  }
+  if (!addCommenterFields.querySelector('[data-cf="mode"]')) return;
+  void saveNewSource(addCommenterForm, document.getElementById('commenterTitle'), {
+    action_kind: 'commenter',
+    stop_words: document.getElementById('commenterStopWords').value,
+    commenter: collectCommenterFields(addCommenterFields),
+  });
 });
 
 // --------------------------------------------------------------------------
@@ -1076,14 +1067,17 @@ testWebhookBtn.addEventListener('click', async () => {
 // Выбор канала из диалогов аккаунта
 // --------------------------------------------------------------------------
 
-const openDialogsBtn = document.getElementById('openDialogsModalBtn');
-if (openDialogsBtn) {
-  openDialogsBtn.addEventListener('click', async () => {
+let dialogsTargetInput;
+for (const button of document.querySelectorAll('[data-dialog-input]')) {
+  button.addEventListener('click', async () => {
+    dialogsTargetInput = document.getElementById(button.dataset.dialogInput);
+    const input = dialogsTargetInput;
     openModalAnimated(dialogsModal);
     dialogsModalBody.innerHTML = html`<div class="u-ta-center u-p-2xl u-c-mute">Загрузка диалогов...</div>`;
     try {
       const res = await apiGet('/api/telegram/dialogs?limit=30');
       const data = await res.json();
+      if (dialogsTargetInput !== input) return;
       dialogsModalBody.innerHTML = (data.dialogs || []).map(d => html`
         <div class="autocomplete-item" data-dialog-target="${d.username ? '@' + d.username : String(d.id)}">
           <div><div class="autocomplete-item-name">${d.name}</div>
@@ -1091,6 +1085,7 @@ if (openDialogsBtn) {
         </div>
       `).join('');
     } catch (e) {
+      if (dialogsTargetInput !== input) return;
       dialogsModalBody.innerHTML = html`<div class="u-c-accent-red u-p-xl">Ошибка загрузки диалогов</div>`;
     }
   });
@@ -1098,8 +1093,8 @@ if (openDialogsBtn) {
 
 dialogsModalBody.addEventListener('click', (event) => {
   const item = event.target.closest('[data-dialog-target]');
-  if (!item) return;
-  newChannelTarget.value = item.dataset.dialogTarget;
+  if (!item || !dialogsTargetInput) return;
+  dialogsTargetInput.value = item.dataset.dialogTarget;
   closeModalAnimated(dialogsModal);
 });
 
