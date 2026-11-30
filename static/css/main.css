@@ -672,12 +672,15 @@
       border-left-color: var(--mute-soft);
     }
 
+    /* Доля, а не `flex: 1.2`: при пропорциональном делении ширина левой
+       колонки зависела от числа кнопок справа, и у Комментатора (без
+       «Запустить» и «Разобрать заново») плашки каналов уезжали вправо. */
     .channel-main-info {
       display: flex;
       flex-direction: column;
       gap: var(--space-xs);
       min-width: 240px;
-      flex: 1.2;
+      flex: 0 0 27%;
     }
 
     .channel-title {
@@ -699,7 +702,7 @@
       display: flex;
       flex-direction: column;
       gap: var(--space-sm);
-      flex: 1.6;
+      flex: 1 1 0;
       min-width: 320px;
     }
 
