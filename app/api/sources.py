@@ -45,6 +45,7 @@ from app.services.decisions import (
 from app.services.integrations import integration_secrets
 from app.services.jobs import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING
 from app.services.journal import add_log
+from app.services.llm import active_provider, model_provider
 from app.services.stopwords import MAX_STOP_WORDS, parse_stop_words
 
 router = APIRouter(dependencies=[Depends(require_user)])
@@ -86,6 +87,7 @@ COMMENTER_DEFAULTS: dict[str, Any] = {
     "precheck_enabled": False,
     "skip_categories": DEFAULT_SKIP_CATEGORIES,
     "writer_model": None,
+    "writer_provider": None,
     "writer_prompt": "",
     "daily_limit": 20,
     "delay_min_seconds": 2,
@@ -139,6 +141,9 @@ class CommenterFields(BaseModel):
     skip_categories: str | None = None
     # пусто — модель кабинета
     writer_model: str | None = Field(default=None, max_length=255)
+    # Провайдер, чей список моделей показан при выборе (15.14). Не прислан —
+    # активный провайдер кабинета. Без модели не значит ничего.
+    writer_provider: Literal["openrouter", "ollama"] | None = None
     writer_prompt: str | None = None
     daily_limit: int | None = Field(default=None, ge=1, le=MAX_INT)
     delay_min_seconds: int | None = Field(default=None, ge=0, le=MAX_INT)
@@ -287,12 +292,22 @@ async def _cabinet_can(repo: TenantRepo) -> dict[str, dict[str, Any]]:
     }
 
 
+async def _active_provider(repo: TenantRepo) -> str:
+    """Активный провайдер кабинета — тем же правилом, что у конвейера."""
+    row = (await repo.db.scalars(repo.query(Integration))).first()
+    return active_provider(row) if row is not None else "openrouter"
+
+
 def _commenter_card(settings: CommenterSettings | None) -> dict[str, Any]:
     """Настройки для клиента. Строки нет (источник создан API до 15.11) —
     умолчания: ровно с ними конвейер и работал бы, будь строка создана."""
     if settings is None:
         return {**COMMENTER_DEFAULTS, "paused_until": None, "pause_reason": None}
     card = {name: getattr(settings, name) for name in COMMENTER_DEFAULTS}
+    # строка до 15.14 провайдера не знает — тот, что выведет и конвейер
+    card["writer_provider"] = model_provider(
+        settings.writer_model, settings.writer_provider
+    )
     card["paused_until"] = settings.paused_until
     card["pause_reason"] = settings.pause_reason
     return card
@@ -341,6 +356,7 @@ def _apply_commenter(
     can: dict[str, dict[str, Any]],
     *,
     creating: bool,
+    active: str = "openrouter",
 ) -> None:
     """Проверить присланные поля и записать их в строку настроек.
 
@@ -366,7 +382,11 @@ def _apply_commenter(
     if req.skip_categories is not None:
         values["skip_categories"] = _check_categories(req.skip_categories)
     if req.writer_model is not None:
-        values["writer_model"] = req.writer_model.strip() or None
+        # модель хранится вместе с провайдером, для которого выбрана (15.14):
+        # переключение провайдера иначе делало её чужой — 404 у автора
+        model = req.writer_model.strip() or None
+        values["writer_model"] = model
+        values["writer_provider"] = (req.writer_provider or active) if model else None
     if req.writer_prompt is not None:
         values["writer_prompt"] = _own_prompt(
             req.writer_prompt, DEFAULT_WRITER_PROMPT, "Промпт автора"
@@ -551,6 +571,7 @@ async def _create_source(
             req.commenter or CommenterFields(),
             await _cabinet_can(repo),
             creating=True,
+            active=await _active_provider(repo),
         )
     elif req.commenter is not None:
         raise HTTPException(
@@ -654,7 +675,13 @@ async def update_commenter(
         # Источник создан API до 15.11 и строки не имеет: правка её заводит.
         settings = _new_settings(repo)
         settings.monitor_id = source.id
-    _apply_commenter(settings, req, await _cabinet_can(repo), creating=False)
+    _apply_commenter(
+        settings,
+        req,
+        await _cabinet_can(repo),
+        creating=False,
+        active=await _active_provider(repo),
+    )
     if creating:
         repo.db.add(settings)
     await repo.db.commit()
@@ -723,6 +750,8 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
             "writer_model": HINT_MODEL,
         },
         "availability": await _cabinet_can(repo),
+        # форма сверяет с ним провайдера модели источника (15.14)
+        "active_provider": await _active_provider(repo),
     }
 
 

@@ -708,8 +708,12 @@ class CommenterSettings(Base):
         default=DEFAULT_SKIP_CATEGORIES,
         server_default=DEFAULT_SKIP_CATEGORIES,
     )
-    # NULL — модель кабинета (integrations.openrouter_model)
+    # NULL — модель кабинета активного провайдера
     writer_model: Mapped[str | None] = mapped_column(String(255))
+    # Провайдер (LLM_PROVIDERS), для которого выбрана writer_model (15.14). Не
+    # совпал с активным — работает модель кабинета: ID одного провайдера
+    # другому непонятен (404). NULL у строк до 15.14 — провайдер по форме ID.
+    writer_provider: Mapped[str | None] = mapped_column(String(16))
     writer_prompt: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
     )

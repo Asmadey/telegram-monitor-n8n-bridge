@@ -24,6 +24,7 @@ import datetime
 import importlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -311,8 +312,12 @@ async def test_migration_0027_only_expands_with_the_reply_key():
         "ключ дубля ответа не держит база (частичный UNIQUE по kind='reply')"
     )
     assert "raise" in source.split("def downgrade")[1], "downgrade обязан бросать"
+    # Число ревизий в CLAUDE.md сверяют свипы test_120/test_164 с деревом:
+    # здесь — только что 0027 им учтена (15.14 добавила 0028, и точное
+    # «27 ревизий» стало бы ложью).
     claude = (ROOT / "CLAUDE.md").read_text()
-    assert "27 ревизий, head `0027`" in claude, "CLAUDE.md не знает о ревизии 0027"
+    head = re.search(r"(\d+) ревизий, head `(\d{4})`", claude)
+    assert head and int(head.group(2)) >= 27, "CLAUDE.md не знает о ревизии 0027"
 
 
 async def test_gateway_sends_a_reply_into_the_discussion_group():
