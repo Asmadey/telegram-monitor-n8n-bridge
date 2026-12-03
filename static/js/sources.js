@@ -142,6 +142,19 @@ for (const container of [addCommenterFields, editCommenterFields]) {
   });
 }
 
+// Ссылки на источники — только при включённой проверке фактов (15.22):
+// выключили проверку — тумблер ссылок гаснет и выключается, сервер иначе
+// ответил бы 400.
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('change', (event) => {
+    if (!event.target.matches('[data-cf="factcheck_enabled"]')) return;
+    const links = container.querySelector('[data-cf="factcheck_links"]');
+    if (!links) return;
+    links.disabled = !event.target.checked;
+    if (!event.target.checked) links.checked = false;
+  });
+}
+
 // Поля Комментатора из формы — тем же набором имён, что принимает сервер.
 // Числа проверяет сервер; здесь только пустое поле не превращается в NaN.
 function collectCommenterFields(container) {
@@ -149,9 +162,9 @@ function collectCommenterFields(container) {
     throw new Error('Настройки Комментатора не загрузились — откройте форму заново');
   }
   const field = (name) => container.querySelector(`[data-cf="${name}"]`);
-  const number = (name) => {
+  const number = (name, what = 'Заполните суточный лимит и задержку числами') => {
     const value = parseInt(field(name).value, 10);
-    if (!Number.isFinite(value)) throw new Error('Заполните суточный лимит и задержку числами');
+    if (!Number.isFinite(value)) throw new Error(what);
     return value;
   };
   const mode = container.querySelector('[data-cf="mode"]:checked');
@@ -165,6 +178,10 @@ function collectCommenterFields(container) {
     delay_max_seconds: number('delay_max_seconds'),
     replies_enabled: field('replies_enabled').checked,
     replies_prompt: field('replies_prompt').value,
+    factcheck_enabled: field('factcheck_enabled').checked,
+    factcheck_links: field('factcheck_enabled').checked && field('factcheck_links').checked,
+    factcheck_max_claims: number('factcheck_max_claims', 'Укажите, сколько утверждений проверять, числом'),
+    factcheck_prompt: field('factcheck_prompt').value,
   };
   // Модель уходит только изменённой и вместе с провайдером, чей список
   // показан (15.14). Неизменённая не шлётся: иначе сохранение формы при
