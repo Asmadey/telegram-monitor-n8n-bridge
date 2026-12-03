@@ -19,8 +19,8 @@ from app.models import Integration
 from app.security.crypto import decrypt, encrypt
 
 # несекретные колонки, обновляемые конфигурационным путём (4.7); секреты
-# (telegram_bot_token, openrouter_api_key, ollama_api_key, webhook_url) сюда
-# НЕ входят
+# (telegram_bot_token, openrouter_api_key, ollama_api_key, tavily_api_key,
+# webhook_url) сюда НЕ входят
 _CONFIG_FIELDS = frozenset(
     {
         "telegram_sender_id",
@@ -44,6 +44,7 @@ async def save_integration_secrets(
     openrouter_api_key: str | None = None,
     webhook_url: str | None = None,
     ollama_api_key: str | None = None,
+    tavily_api_key: str | None = None,
 ) -> Integration:
     """Сохранить секреты интеграций зашифрованными (upsert по user_id)."""
     row = (
@@ -64,6 +65,11 @@ async def save_integration_secrets(
         # NULL, а не "": колонка добавлена ревизией 0024 без умолчания
         row.ollama_api_key_encrypted = (
             encrypt(ollama_api_key) if ollama_api_key else None
+        )
+    if tavily_api_key is not None:
+        # NULL, как у Ollama: колонка добавлена ревизией 0029 без умолчания
+        row.tavily_api_key_encrypted = (
+            encrypt(tavily_api_key) if tavily_api_key else None
         )
     if webhook_url is not None:
         row.webhook_url_encrypted = encrypt(webhook_url) if webhook_url else ""
@@ -90,6 +96,11 @@ def integration_secrets(row: Integration) -> dict[str, str]:
         "ollama_api_key": (
             decrypt(row.ollama_api_key_encrypted)
             if row.ollama_api_key_encrypted
+            else ""
+        ),
+        "tavily_api_key": (
+            decrypt(row.tavily_api_key_encrypted)
+            if row.tavily_api_key_encrypted
             else ""
         ),
     }
