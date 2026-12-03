@@ -49,9 +49,9 @@ from app.models import (
     Monitor,
     MonitorChannel,
 )
-from app.services import bot_api
+from app.services import bot_api, factcheck
 from app.services.alerts import alert_owner
-from app.services.content_guard import forbidden_content
+from app.services.content_guard import forbidden_content, strip_labels
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
 from app.services.llm import _add_tokens
@@ -190,6 +190,23 @@ def approval_text(entry: CommentLog, *, hint: bool = True) -> str:
             "текстом, «Отклонить» — оставит.</i>",
         ]
     return "\n".join(lines)
+
+
+async def package_of(db, entry: CommentLog) -> dict | None:
+    """Пакет проверки фактов строки (15.20): у комментария — свой, у ответа
+    на ответ — корня ветки (поиск для ответов не зовётся)."""
+    if not _is_reply(entry):
+        return entry.factcheck_json
+    if entry.parent_id is None:
+        return None
+    root = (
+        await db.scalars(
+            TenantRepo(db, entry.user_id)
+            .query(CommentLog)
+            .where(CommentLog.id == entry.parent_id)
+        )
+    ).first()
+    return root.factcheck_json if root is not None else None
 
 
 def _note(entry: CommentLog, text: str) -> None:
@@ -525,7 +542,9 @@ class CommenterBot:
 
         reply = _is_reply(entry)
         text = entry.comment_text or ""
-        reason = forbidden_content(text)
+        # метки источников `[N]` — не адреса: запреты проверяются без них,
+        # как в слое 15.4
+        reason = forbidden_content(strip_labels(text))
         if not text.strip():
             reason = "нет текста ответа" if reply else "нет текста комментария"
         if reason:
@@ -536,6 +555,7 @@ class CommenterBot:
             await self._keep(db, chat, entry, problem)
             return Step()
         settings, channel = loaded
+        links = factcheck.send_links(await package_of(db, entry), settings)
         if reply and not settings.replies_enabled:
             await self._keep(db, chat, entry, "ответы на ответы у источника выключены")
             return Step()
@@ -559,6 +579,7 @@ class CommenterBot:
                 text=text,
                 channel_username=channel.chat_username,
                 alert=self.alert,
+                allowed_links=links,
             )
         elif placeholder:
             result = await outbound.edit_comment(
@@ -569,6 +590,7 @@ class CommenterBot:
                 entry=entry,
                 text=text,
                 alert=self.alert,
+                allowed_links=links,
             )
         else:
             spec = {"chat_id": entry.chat_id, "chat_target": channel.chat_target}
@@ -587,6 +609,7 @@ class CommenterBot:
                 text=text,
                 channel_username=channel.chat_username,
                 alert=self.alert,
+                allowed_links=links,
             )
 
         if result.ok:

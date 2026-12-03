@@ -28,9 +28,10 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -182,8 +183,11 @@ class Evidence:
 
     @property
     def usable(self) -> bool:
-        """Есть что дать автору: утверждения и хоть один источник."""
-        return self.reason is None and bool(self.claims) and bool(self.sources)
+        """Есть что дать автору: проверка состоялась и нашёлся хоть один
+        источник (у поста без утверждений источников нет — поиск не звался).
+        Ответ на ответ берёт пакет корня и тогда, когда в нём одни
+        источники."""
+        return self.reason is None and bool(self.sources)
 
     def links_by_number(self) -> dict[int, str]:
         return {source.n: source.url for source in self.sources}
@@ -522,3 +526,87 @@ async def gather_evidence(
         texts = dict.fromkeys(r.reason_text for r in failed)
         evidence.notes.append("часть запросов Tavily не удалась: " + "; ".join(texts))
     return evidence
+
+
+# --------------------------------------------------------------------------
+# Автор с источниками (15.20)
+# --------------------------------------------------------------------------
+
+VERDICT_ICONS = {"confirmed": "✅", "refuted": "❌", "partly": "⚠️", "no_data": "❔"}
+VERDICT_WORDS = {
+    "confirmed": "подтверждено",
+    "refuted": "опровергнуто",
+    "partly": "частично",
+    "no_data": "нет данных",
+}
+MAX_NOTE_CHARS = 300
+
+
+def _host(url: str) -> str:
+    host = (urlsplit(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def author_content(evidence: Evidence) -> dict:
+    """Что видит автор из пакета: утверждения и источники по номерам.
+
+    Адресов нет: сослаться модель может только номером, а адрес подставит
+    код. Сайт — имя хоста, чтобы источник можно было назвать словами."""
+    return {
+        "утверждения": [claim.claim for claim in evidence.claims],
+        "источники": [
+            {
+                "n": source.n,
+                "сайт": _host(source.url),
+                "заголовок": source.title,
+                "фрагмент": source.snippet,
+                "к утверждениям": [i + 1 for i in source.claims],
+            }
+            for source in evidence.sources
+        ],
+    }
+
+
+def normalize_verdicts(raw: Any, evidence: Evidence) -> list[dict]:
+    """Вердикты автора → чистые словари. Номер источника вне пакета
+    отбрасывается, неизвестный вердикт — «нет данных»: модель не может
+    сослаться на то, чего ей не давали."""
+    valid = {source.n for source in evidence.sources}
+    verdicts: list[dict] = []
+    for item in _list(raw):
+        if not isinstance(item, dict):
+            continue
+        claim = _str(item.get("claim"))[:MAX_CLAIM_CHARS]
+        if not claim:
+            continue
+        verdict = item.get("verdict")
+        numbers: list[int] = []
+        for n in _list(item.get("sources")):
+            if isinstance(n, int) and not isinstance(n, bool) and n in valid:
+                if n not in numbers:
+                    numbers.append(n)
+        verdicts.append(
+            {
+                "claim": claim,
+                "verdict": verdict if verdict in VERDICTS else "no_data",
+                "sources": numbers,
+                "note": _str(item.get("note"))[:MAX_NOTE_CHARS],
+            }
+        )
+    return verdicts
+
+
+def send_links(data: Any, settings: Any) -> Mapping[int, str] | None:
+    """Разрешённые ссылки «(источник)» для отправки текста по пакету `data`.
+
+    None — пакета нет или проверка не состоялась: текст уходит дословно, как
+    до 15.20. Иначе — метки `[N]` в тексте есть, и с ними решает тумблер:
+    ссылки включены (и проверка включена) — адреса источников ЭТОГО пакета
+    по номерам; выключены — пусто, метки вырезаются."""
+    evidence = Evidence.from_json(data)
+    if evidence is None or not evidence.usable:
+        return None
+    on = bool(getattr(settings, "factcheck_enabled", False)) and bool(
+        getattr(settings, "factcheck_links", False)
+    )
+    return evidence.links_by_number() if on else {}
