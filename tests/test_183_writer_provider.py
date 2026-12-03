@@ -339,7 +339,10 @@ def test_migration_0028_only_expands_and_claude_md_knows_it():
     assert "drop_column" not in source, "ревизия 0028 обязана только расширять"
     assert "raise" in source.split("def downgrade")[1], "downgrade обязан бросать"
     claude = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "28 ревизий, head `0028`" in claude, "CLAUDE.md не знает о ревизии 0028"
+    # Точное «28 ревизий» стало ложью с 0029 (15.17) — как в test_179, здесь
+    # только «0028 учтена»; число с деревом сверяют свипы test_120/test_164.
+    head = re.search(r"(\d+) ревизий, head `(\d{4})`", claude)
+    assert head and int(head.group(2)) >= 28, "CLAUDE.md не знает о ревизии 0028"
 
 
 # --------------------------------------------------------------------------

@@ -46,7 +46,13 @@ SECRET_FIELDS = ("api_key", "bot_token", "webhook_url")
 
 # Поля ввода, в которые секрет вводят. Сырое значение в них не приходит
 # никогда, поэтому пустота — норма, а не признак «пользователь стёр».
-SECRET_INPUTS = ("openrouterApiKey", "ollamaApiKey", "tgBotToken", "webhookUrlInput")
+SECRET_INPUTS = (
+    "openrouterApiKey",
+    "ollamaApiKey",
+    "tavilyApiKey",
+    "tgBotToken",
+    "webhookUrlInput",
+)
 
 
 def _js_sources() -> list[pathlib.Path]:
@@ -170,5 +176,10 @@ def test_clearing_a_secret_is_a_separate_deliberate_action():
         "строка = очистить») перестал быть достижимым из интерфейса"
     )
     markup = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-    for button in ("clearApiKeyBtn", "clearTgBotTokenBtn", "clearWebhookBtn"):
+    for button in (
+        "clearApiKeyBtn",
+        "clearTgBotTokenBtn",
+        "clearWebhookBtn",
+        "clearTavilyKeyBtn",
+    ):
         assert button in markup, f"в разметке нет кнопки очистки {button}"

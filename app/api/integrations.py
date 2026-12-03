@@ -1,6 +1,7 @@
 """Настройки интеграций (К2) — порт server.py:1530-1791: n8n, OpenRouter, бот.
 
-С 15.2 — ещё Ollama Cloud и переключатель активного LLM-провайдера.
+С 15.2 — ещё Ollama Cloud и переключатель активного LLM-провайдера; с 15.17 —
+ключ Tavily (поиск для проверки фактов Комментатора).
 
 Самая опасная часть монолита: эндпоинты открыты всему интернету, отдают сырые
 ключи (К3), хранят их открытым текстом (К4) и принимают произвольный
@@ -62,6 +63,10 @@ class OpenRouterConfig(BaseModel):
 class OllamaConfig(BaseModel):
     api_key: str | None = None
     model: str | None = None
+
+
+class TavilyConfig(BaseModel):
+    api_key: str | None = None
 
 
 class LLMProviderChoice(BaseModel):
@@ -223,6 +228,35 @@ async def save_ollama(
     return await get_ollama(repo)
 
 
+# --------------------------------------------------------------------------
+# Tavily — поиск для проверки фактов (15.17)
+# --------------------------------------------------------------------------
+#
+# Те же три правила, что у ключей ИИ: наружу — маска и признак наличия,
+# отсутствующее поле не затирает, "" — очищает.
+
+
+@router.get("/api/tavily")
+async def get_tavily(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    _, secrets = await _secrets(repo)
+    key = secrets.get("tavily_api_key", "")
+    return {"has_key": bool(key), "api_key_masked": mask(key)}
+
+
+@router.post("/api/tavily")
+async def save_tavily(
+    req: TavilyConfig, repo: TenantRepo = Depends(get_tenant_repo)
+) -> dict:
+    if req.api_key is not None:
+        await save_integration_secrets(
+            repo.db, repo.user_id, tavily_api_key=req.api_key.strip()
+        )
+    await add_log(
+        repo.db, repo.user_id, "SETTINGS", "Сохранены настройки Tavily", "SUCCESS"
+    )
+    return await get_tavily(repo)
+
+
 @router.get("/api/llm-provider")
 async def get_llm_provider(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
     row, secrets = await _secrets(repo)
@@ -360,6 +394,11 @@ async def reveal_openrouter_key(repo: TenantRepo = Depends(get_tenant_repo)) -> 
 @router.post("/api/ollama/reveal")
 async def reveal_ollama_key(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
     return await _reveal(repo, "ollama_api_key", "ключ Ollama Cloud")
+
+
+@router.post("/api/tavily/reveal")
+async def reveal_tavily_key(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
+    return await _reveal(repo, "tavily_api_key", "ключ Tavily")
 
 
 @router.post("/api/telegram-forward/reveal")

@@ -1,6 +1,6 @@
 """Проверочные кнопки интеграций (К2) — порт server.py:1544, 1719, 1773.
 
-С 15.2 — ещё проверка ключа Ollama Cloud.
+С 15.2 — ещё проверка ключа Ollama Cloud, с 15.17 — ключа Tavily.
 
 «Тестовый вебхук», «проверить ключ», «тестовое сообщение». В монолите каждая
 ходит наружу прямо из обработчика и открыта всему интернету.
@@ -40,6 +40,16 @@ TEST_PAYLOAD = {
     "event": "test_ping",
     "messages": [],
 }
+
+
+class CheckFailed(Exception):
+    """Сервис ответил, но отказал. Текст — готовая причина для человека.
+
+    Клиент Tavily (15.18) исключений не бросает и сбой отдаёт причиной из
+    своего словаря (`REASON_TEXT`) — без ключа и без тела ответа. Её и
+    показываем: «лимит кредитов» и «ключ отвергнут» лечатся по-разному, а
+    общее «не ответил» не говорит, что делать.
+    """
 
 
 async def get_outbound():
@@ -94,6 +104,15 @@ async def get_outbound():
             if not response:
                 raise RuntimeError("Ollama Cloud returned an empty response")
             return {"model": model, "response": response, "tokens": tokens}
+        if kind == "tavily":
+            from app.services import tavily
+
+            # минимальный поиск basic — ровно 1 кредит из бесплатной тысячи
+            found = await tavily.search("Telegram", api_key=target, max_results=1)
+            # «ничего не нашлось» — ключ принят, это успех проверки ключа
+            if not found.ok and found.reason != "empty":
+                raise CheckFailed(found.reason_text)
+            return {"results": len(found.hits), "credits": found.credits}
         if kind == "telegram_bot":
             from app.services import dispatch
 
@@ -122,6 +141,15 @@ async def _secrets(repo: TenantRepo) -> tuple[Integration | None, dict[str, str]
     return row, (integration_secrets(row) if row is not None else {})
 
 
+_PROVIDERS = {
+    "webhook": "n8n",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama Cloud",
+    "tavily": "Tavily",
+    "telegram_bot": "Telegram Bot API",
+}
+
+
 async def _run_check(
     repo: TenantRepo,
     outbound,
@@ -138,13 +166,20 @@ async def _run_check(
         raise HTTPException(
             status_code=400, detail=f"Небезопасный адрес: {exc}"
         ) from exc
+    except CheckFailed as exc:
+        provider = _PROVIDERS.get(kind, "Внешний сервис")
+        await add_log(
+            repo.db,
+            repo.user_id,
+            "CHECK_FAILED",
+            f"Проверка {provider} не прошла: {exc}",
+            "ERROR",
+        )
+        raise HTTPException(
+            status_code=502, detail=f"Проверка {provider} не прошла: {exc}"
+        ) from exc
     except Exception as exc:  # сбой внешнего сервиса — не наша 500
-        provider = {
-            "webhook": "n8n",
-            "openrouter": "OpenRouter",
-            "ollama": "Ollama Cloud",
-            "telegram_bot": "Telegram Bot API",
-        }.get(kind, "Внешний сервис")
+        provider = _PROVIDERS.get(kind, "Внешний сервис")
         await add_log(
             repo.db,
             repo.user_id,
@@ -206,6 +241,20 @@ async def test_ollama(
         secrets.get("ollama_api_key", ""),
         "Ключ Ollama Cloud не задан",
         {"model": (row.ollama_model if row else "") or ""},
+    )
+
+
+@router.post("/api/tavily/test")
+async def test_tavily(
+    repo: TenantRepo = Depends(get_tenant_repo), outbound=Depends(get_outbound)
+) -> dict:
+    _, secrets = await _secrets(repo)
+    return await _run_check(
+        repo,
+        outbound,
+        "tavily",
+        secrets.get("tavily_api_key", ""),
+        "Ключ Tavily не задан",
     )
 
 

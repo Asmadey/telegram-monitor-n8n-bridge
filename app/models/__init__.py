@@ -484,6 +484,9 @@ class Integration(Base):
     # Ollama Cloud: ключ только зашифрованным, NULL — ключа нет.
     ollama_api_key_encrypted: Mapped[str | None] = mapped_column(Text)
     ollama_model: Mapped[str | None] = mapped_column(String(255))
+    # Tavily — поиск для проверки фактов Комментатора (15.17): ключ только
+    # зашифрованным, NULL — ключа нет.
+    tavily_api_key_encrypted: Mapped[str | None] = mapped_column(Text)
     webhook_url_encrypted: Mapped[str] = mapped_column(Text, nullable=False, default="")
     auto_webhook_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True

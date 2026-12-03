@@ -10,7 +10,7 @@ import { checkHealth, showAccount } from './auth.js';
 import { loadFeed } from './feed.js';
 import { loadSources, refreshSourceTimers } from './sources.js';
 import { loadSavedMessages } from './messages.js';
-import { loadOpenRouterConfig, loadOllamaConfig, loadLlmProvider, loadTgForwardConfig, loadCleanupConfig } from './integration.js';
+import { loadOpenRouterConfig, loadOllamaConfig, loadTavilyConfig, loadLlmProvider, loadTgForwardConfig, loadCleanupConfig } from './integration.js';
 import { loadLogs, loadOpsStatus } from './logs.js';
 import { loadUsage } from './usage.js';
 import './account.js';
@@ -59,6 +59,7 @@ function switchTab(tabId, updateUrl = true) {
     loadSources();
     loadOpenRouterConfig();
     loadOllamaConfig();
+    loadTavilyConfig();
     loadLlmProvider();
     loadTgForwardConfig();
     loadUsage();
@@ -128,6 +129,7 @@ async function start() {
   loadSavedMessages();
   loadOpenRouterConfig();
   loadOllamaConfig();
+  loadTavilyConfig();
   loadLlmProvider();
   loadTgForwardConfig();
   initTabFromUrl();

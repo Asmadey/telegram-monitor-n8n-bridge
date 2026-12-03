@@ -492,6 +492,37 @@
         </div>
       </div>
 
+      <!-- ==================== TAVILY CARD (15.17) ==================== -->
+      <!-- Поиск в интернете для проверки фактов Комментатора. Ключ — по тем же
+           правилам, что ключи ИИ: зашифрован, наружу маской, показ — «глазиком»
+           с записью в журнал, очистка — отдельной кнопкой. -->
+      <div id="tavilyCard" class="card u-maxw-800 u-m-0-auto-2xl-auto" >
+        <div class="card-header">
+          <div class="card-title">Поиск в интернете — Tavily</div>
+        </div>
+        <p class="u-fs-caption u-c-body-mid u-m-0-0-md-0">
+          Нужен Комментатору для проверки фактов: утверждения поста сверяются с найденными источниками. Бесплатно — 1000 кредитов в месяц, одно утверждение стоит один кредит.
+        </p>
+
+        <div class="form-group">
+          <label for="tavilyApiKey">API Ключ Tavily (tvly-...):</label>
+          <div class="u-d-flex u-gap-sm">
+            <input type="password" id="tavilyApiKey" name="tavily_api_key" autocomplete="new-password" placeholder="tvly-..." spellcheck="false" class="u-flex-1">
+            <button type="button" id="toggleTavilyKeyVisibility" class="btn btn-secondary btn-sm u-p-0-md" title="Показать/скрыть ключ">👁️</button>
+            <button type="button" id="clearTavilyKeyBtn" class="btn btn-secondary btn-sm u-p-0-md" title="Удалить сохранённый ключ">🗑️</button>
+          </div>
+          <p id="tavilyKeyStatus" class="u-fs-caption u-mt-xs"></p>
+          <p class="u-fs-caption u-c-body-mid u-mt-xs">
+            Ключ хранится зашифрованным. Получить ключ: <a href="https://app.tavily.com" target="_blank" rel="noopener noreferrer" class="u-c-accent-blue-deep u-td-underline">app.tavily.com</a>.
+          </p>
+        </div>
+
+        <div class="u-d-flex u-gap-sm u-mt-sm">
+          <button id="saveTavilyBtn" class="btn btn-primary u-flex-1" >Сохранить ключ Tavily</button>
+          <button id="testTavilyBtn" class="btn btn-secondary">Тест Tavily</button>
+        </div>
+      </div>
+
       <!-- ==================== ACCOUNT CARD (13.2) ==================== -->
       <!-- Право, до которого не дойти из кабинета, правом не является:
            до 13.2 единственным способом удалить аккаунт была просьба к

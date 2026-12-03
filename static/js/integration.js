@@ -1,5 +1,5 @@
 // integration.js — вкладка «Интеграции»: активный ИИ-провайдер (15.2),
-// OpenRouter (каталог моделей, тест LLM), Ollama Cloud, Telegram-бот, JSON-пример вебхука, автоочистка БД
+// OpenRouter (каталог моделей, тест LLM), Ollama Cloud, Tavily (15.17), Telegram-бот, JSON-пример вебхука, автоочистка БД
 // (задача 5.1, разрез index.html).
 //
 // selectModelItem и quickFilterModel вызываются из inline-JS разметки —
@@ -66,6 +66,14 @@ const ollamaTestResultBox = document.getElementById('ollamaTestResultBox');
 const ollamaTestResultText = document.getElementById('ollamaTestResultText');
 const DEFAULT_OLLAMA_MODEL = 'gpt-oss:120b';
 const PROVIDER_NAMES = { openrouter: 'OpenRouter', ollama: 'Ollama Cloud' };
+
+// Tavily — поиск для проверки фактов Комментатора (15.17)
+const tavilyApiKey = document.getElementById('tavilyApiKey');
+const toggleTavilyKeyVisibility = document.getElementById('toggleTavilyKeyVisibility');
+const clearTavilyKeyBtn = document.getElementById('clearTavilyKeyBtn');
+const tavilyKeyStatus = document.getElementById('tavilyKeyStatus');
+const saveTavilyBtn = document.getElementById('saveTavilyBtn');
+const testTavilyBtn = document.getElementById('testTavilyBtn');
 
 // Telegram Bot Forward
 const tgBotToken = document.getElementById('tgBotToken');
@@ -716,6 +724,79 @@ testOllamaBtn.addEventListener('click', async () => {
     showToast('Ошибка сети: ' + e.message, true);
   } finally {
     testOllamaBtn.disabled = false;
+  }
+});
+
+// ==================== TAVILY (15.17) ====================
+// Ключ живёт по правилам ключей ИИ: поле заполняется маской, на сервер
+// уходит только через withSecret, очистка — отдельной кнопкой.
+
+toggleTavilyKeyVisibility.addEventListener('click', () => {
+  toggleSecretVisibility(tavilyApiKey, toggleTavilyKeyVisibility, '/api/tavily/reveal');
+});
+
+export async function loadTavilyConfig() {
+  try {
+    const res = await apiGet('/api/tavily');
+    const data = await res.json();
+    fillSecretField(tavilyApiKey, tavilyKeyStatus, {
+      present: data.has_key, masked: data.api_key_masked, noun: 'Ключ'
+    });
+  } catch (e) {
+    console.error('Error loading Tavily config:', e);
+  }
+}
+
+saveTavilyBtn.addEventListener('click', async () => {
+  saveTavilyBtn.disabled = true;
+  try {
+    const res = await apiFetch('/api/tavily', {
+      method: 'POST',
+      body: withSecret({}, 'api_key', tavilyApiKey)
+    });
+    if (res.ok) {
+      showToast('Ключ Tavily сохранён');
+      await loadTavilyConfig();
+    } else {
+      const err = await res.json();
+      showToast(err.detail || 'Ошибка сохранения', true);
+    }
+  } catch (e) {
+    showToast('Ошибка: ' + e.message, true);
+  } finally {
+    saveTavilyBtn.disabled = false;
+  }
+});
+
+clearTavilyKeyBtn.addEventListener('click', async () => {
+  if (!confirm('Удалить сохранённый ключ Tavily? Проверка фактов у Комментаторов перестанет работать.')) return;
+  try {
+    const res = await clearSecret('/api/tavily', 'api_key');
+    if (res.ok) {
+      showToast('Ключ Tavily удалён');
+      await loadTavilyConfig();
+    } else {
+      showToast('Не удалось удалить ключ', true);
+    }
+  } catch (e) {
+    showToast('Ошибка: ' + e.message, true);
+  }
+});
+
+testTavilyBtn.addEventListener('click', async () => {
+  testTavilyBtn.disabled = true;
+  try {
+    const res = await apiFetch('/api/tavily/test', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.status === 'ok') {
+      showToast('Ключ Tavily работает: поиск ответил');
+    } else {
+      showToast(data.detail || 'Ошибка проверки Tavily', true);
+    }
+  } catch (e) {
+    showToast('Ошибка сети: ' + e.message, true);
+  } finally {
+    testTavilyBtn.disabled = false;
   }
 });
 
