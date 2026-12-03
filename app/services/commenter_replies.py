@@ -39,7 +39,7 @@ from app.models import (
     Monitor,
     MonitorChannel,
 )
-from app.services import outbound
+from app.services import factcheck, outbound
 from app.services.alerts import alert_owner
 from app.services.commenter_listener import (
     ACTION_COMMENTER,
@@ -64,6 +64,7 @@ from app.services.commenter_pipeline import (
     reply_system_prompt,
     resolve_writer,
 )
+from app.services.content_guard import keep_labels
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
 from app.services.llm import _add_tokens
@@ -305,17 +306,29 @@ class ReplyPipeline:
         if writer.note:
             run.notes.append(writer.note)
 
+        # Пакет источников корня ветки (15.20): без нового поиска, с тем же
+        # тумблером ссылок. Нет пакета — ответ как до проверки фактов.
+        links = factcheck.send_links(run.root.factcheck_json, settings)
+        content = await self._content(run)
+        if links is not None:
+            package = factcheck.Evidence.from_json(run.root.factcheck_json)
+            assert package is not None
+            content.update(factcheck.author_content(package))
+            content["вердикты по посту"] = package.verdicts
         try:
             draft = await compose(
                 writer.caller,
                 provider=writer.provider,
                 model=writer.model,
-                system=reply_system_prompt(settings.replies_prompt),
+                system=reply_system_prompt(
+                    settings.replies_prompt,
+                    links=None if links is None else bool(links),
+                ),
                 post="",
                 channel_title=run.title,
                 can_skip=True,
                 timeout=self.author_timeout,
-                content=await self._content(run),
+                content=content,
             )
         except AuthorFailure as failure:
             await self._tokens(run, failure.tokens)
@@ -325,7 +338,12 @@ class ReplyPipeline:
             run.notes.append(draft.warning)
         if draft.skip:
             return await self._skip(run, f"Пропущен автором: {draft.reason}")
-        entry.comment_text = draft.comment
+        comment = draft.comment if links is None else keep_labels(draft.comment, links)
+        if not comment:
+            return await self._fail(
+                run, "автор не написал ответ: в тексте одни метки источников"
+            )
+        entry.comment_text = comment
         await run.db.commit()
         if settings.mode != "auto":
             return await self._await_approval(run)
@@ -443,6 +461,7 @@ class ReplyPipeline:
             text=entry.comment_text or "",
             channel_username=run.username,
             alert=self.alert,
+            allowed_links=factcheck.send_links(run.root.factcheck_json, run.settings),
         )
         if result.ok:
             await self._finish(run)

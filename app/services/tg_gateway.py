@@ -24,6 +24,11 @@ from app.services.tg_credentials import require_credentials
 logger = logging.getLogger(__name__)
 
 
+def _mode(html: bool) -> str | None:
+    """`parse_mode` записи: дословно или HTML со ссылками на источники."""
+    return "html" if html else None
+
+
 class TelegramGateway:
     def __init__(self, pool):
         self.pool = pool
@@ -151,19 +156,29 @@ class TelegramGateway:
     # --- Запись от аккаунта (15.4). Заслоны — в app/services/outbound.py:
     # шлюз только делает вызов, решать, можно ли писать, — не его дело.
 
-    async def send_comment(self, client, channel, post_id: int, text: str):
+    async def send_comment(
+        self, client, channel, post_id: int, text: str, *, html: bool = False
+    ):
         """Комментарий под постом канала.
 
         `comment_to` Telethon сам находит группу обсуждения канала, и
         вернувшееся сообщение лежит В ГРУППЕ: его `chat_id` — группа, а не
         канал. `parse_mode=None`: текст публикуется дословно — разметка
         Markdown съела бы подчёркивания и звёздочки из текста модели.
+        `html=True` — только для текста, собранного слоем 15.4 из меток
+        источников (15.20): весь прочий текст в нём уже экранирован.
         """
         return await client.send_message(
-            channel, text, comment_to=post_id, parse_mode=None, link_preview=False
+            channel,
+            text,
+            comment_to=post_id,
+            parse_mode=_mode(html),
+            link_preview=False,
         )
 
-    async def send_reply(self, client, chat_id: int, reply_to: int, text: str):
+    async def send_reply(
+        self, client, chat_id: int, reply_to: int, text: str, *, html: bool = False
+    ):
         """Ответ человеку в группе обсуждения (15.10): `reply_to` — id его
         сообщения, поэтому ответ ложится в ту же ветку под постом.
 
@@ -173,15 +188,25 @@ class TelegramGateway:
         """
         try:
             return await client.send_message(
-                chat_id, text, reply_to=reply_to, parse_mode=None, link_preview=False
+                chat_id,
+                text,
+                reply_to=reply_to,
+                parse_mode=_mode(html),
+                link_preview=False,
             )
         except ValueError:
             await self.prime(client)
             return await client.send_message(
-                chat_id, text, reply_to=reply_to, parse_mode=None, link_preview=False
+                chat_id,
+                text,
+                reply_to=reply_to,
+                parse_mode=_mode(html),
+                link_preview=False,
             )
 
-    async def edit_comment(self, client, chat_id: int, message_id: int, text: str):
+    async def edit_comment(
+        self, client, chat_id: int, message_id: int, text: str, *, html: bool = False
+    ):
         """Правка своего сообщения в группе обсуждения.
 
         Голый id группы разрешается только из кэша сущностей, а
@@ -192,12 +217,12 @@ class TelegramGateway:
         """
         try:
             return await client.edit_message(
-                chat_id, message_id, text, parse_mode=None, link_preview=False
+                chat_id, message_id, text, parse_mode=_mode(html), link_preview=False
             )
         except ValueError:
             await self.prime(client)
             return await client.edit_message(
-                chat_id, message_id, text, parse_mode=None, link_preview=False
+                chat_id, message_id, text, parse_mode=_mode(html), link_preview=False
             )
 
     async def avatar(self, client, entity) -> bytes | None:

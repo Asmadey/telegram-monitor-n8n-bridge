@@ -47,10 +47,9 @@ import datetime
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-import httpx
 from telethon import utils
 
 from app.db import TenantRepo
@@ -61,10 +60,15 @@ from app.models import (
     Monitor,
     MonitorChannel,
 )
-from app.services import outbound
+from app.services import factcheck, outbound
 from app.services.alerts import alert_owner
 from app.services.commenter_listener import ACTION_COMMENTER, FRESH_FOR
-from app.services.commenter_prompts import DEFAULT_REPLY_PROMPT, DEFAULT_WRITER_PROMPT
+from app.services.commenter_prompts import (
+    DEFAULT_FACTCHECK_PROMPT,
+    DEFAULT_REPLY_PROMPT,
+    DEFAULT_WRITER_PROMPT,
+)
+from app.services.content_guard import keep_labels
 from app.services.decisions import (
     DECISIONS_MODEL,
     Verdict,
@@ -80,6 +84,7 @@ from app.services.llm import (
     active_api_key,
     active_model,
     active_provider,
+    ask_with_schema_fallback,
     llm_caller_for,
     model_provider,
 )
@@ -161,6 +166,44 @@ CONTRACT_REPLY = (
     '"summary": "<суть реплики одной фразой>"}.'
 )
 
+# --- Проверка фактов (15.20): платформенная часть и контракт ----------------
+# Тоже ПОСЛЕ промпта пользователя (`factcheck_prompt`): правила меток и
+# запреты не отменяет никакой стиль.
+FACTCHECK_RULES = (
+    "- в «источники» — найденное по утверждениям поста, с номерами; опирайся "
+    "только на них и не выдумывай фактов сверх них;\n"
+    "- по каждому утверждению из «утверждения» дай вердикт: confirmed — "
+    "источники подтверждают, refuted — опровергают, partly — подтверждают "
+    "частично, no_data — данных нет; в sources — номера источников вердикта;"
+)
+LABELS_ON = (
+    "- сослаться на источник в комментарии можно только меткой [N] — его "
+    "номером из «источники» — сразу после фразы; адрес не пиши: ссылку "
+    "поставит площадка; домены сайтов не пиши."
+)
+LABELS_OFF = (
+    "- в комментарии нет ни меток вида [N], ни адресов, ни доменов: источник, "
+    "если нужно, назови словами — издание или организацию."
+)
+_VERDICT_EXAMPLE = (
+    '"verdicts": [{"claim": "<утверждение>", "verdict": '
+    '"confirmed|refuted|partly|no_data", "sources": [1], "note": "<почему, '
+    'коротко>"}]'
+)
+CONTRACT_FACTCHECK_READY = (
+    "Если под этим постом писать не стоит, ответь skip: true, причину — в "
+    "reason, comment — пустой.\n"
+    "Ответ — только JSON-объект, без обёртки и текста вокруг:\n"
+    '{"skip": false, "reason": "", ' + _VERDICT_EXAMPLE + ", "
+    '"comment": "<текст комментария>", "summary": "<суть поста одной фразой>"}'
+)
+CONTRACT_FACTCHECK_PLACEHOLDER = (
+    "Комментарий нужен обязательно: пропустить этот пост нельзя.\n"
+    "Ответ — только JSON-объект, без обёртки и текста вокруг:\n"
+    "{" + _VERDICT_EXAMPLE + ", "
+    '"comment": "<текст комментария>", "summary": "<суть поста одной фразой>"}'
+)
+
 WARN_NOT_JSON = (
     "Предупреждение: ответ модели не в формате JSON — весь текст принят как комментарий"
 )
@@ -176,19 +219,61 @@ def writer_system_prompt(user_prompt: str | None, *, can_skip: bool) -> str:
     return f"{head}\n\n{PLATFORM_RULES}\n\n{contract}"
 
 
-def reply_system_prompt(user_prompt: str | None) -> str:
+def factcheck_rules(*, links: bool, verdicts: bool = True) -> str:
+    """Платформенная часть автора с источниками: общие правила площадки,
+    вердикты (у комментария) и правило меток своего тумблера."""
+    parts = [PLATFORM_RULES]
+    if verdicts:
+        parts.append(FACTCHECK_RULES)
+    parts.append(LABELS_ON if links else LABELS_OFF)
+    return "\n".join(parts)
+
+
+def factcheck_system_prompt(
+    user_prompt: str | None, *, can_skip: bool, links: bool
+) -> str:
+    """Автор с источниками (15.20): промпт стиля пользователя (или
+    умолчание) → платформенная часть → контракт с вердиктами — последним."""
+    head = (user_prompt or "").strip() or DEFAULT_FACTCHECK_PROMPT
+    contract = CONTRACT_FACTCHECK_READY if can_skip else CONTRACT_FACTCHECK_PLACEHOLDER
+    return f"{head}\n\n{factcheck_rules(links=links)}\n\n{contract}"
+
+
+def reply_system_prompt(user_prompt: str | None, *, links: bool | None = None) -> str:
     """Системный промпт ответа на ответ: промпт источника (или по умолчанию)
-    + те же платформенные правила + контракт ответа — правила последними."""
+    + те же платформенные правила + контракт ответа — правила последними.
+
+    `links` не None — у корня ветки есть пакет источников (15.20): к правилам
+    добавляется правило меток того же тумблера."""
     head = (user_prompt or "").strip() or DEFAULT_REPLY_PROMPT
-    return f"{head}\n\n{PLATFORM_RULES}\n\n{CONTRACT_REPLY}"
+    rules = (
+        PLATFORM_RULES
+        if links is None
+        else factcheck_rules(links=links, verdicts=False)
+    )
+    return f"{head}\n\n{rules}\n\n{CONTRACT_REPLY}"
 
 
-def writer_schema(*, can_skip: bool) -> dict:
-    """Схема ответа для OpenRouter. У способа Б варианта пропуска нет вовсе."""
+def writer_schema(*, can_skip: bool, verdicts: bool = False) -> dict:
+    """Схема ответа для OpenRouter. У способа Б варианта пропуска нет вовсе;
+    у автора с источниками (15.20) — ещё вердикты по утверждениям."""
     props: dict[str, dict] = {}
     if can_skip:
         props["skip"] = {"type": "boolean"}
         props["reason"] = {"type": "string"}
+    if verdicts:
+        item = {
+            "type": "object",
+            "properties": {
+                "claim": {"type": "string"},
+                "verdict": {"type": "string", "enum": list(factcheck.VERDICTS)},
+                "sources": {"type": "array", "items": {"type": "integer"}},
+                "note": {"type": "string"},
+            },
+            "required": ["claim", "verdict", "sources", "note"],
+            "additionalProperties": False,
+        }
+        props["verdicts"] = {"type": "array", "items": item}
     props["comment"] = {"type": "string"}
     props["summary"] = {"type": "string"}
     return {
@@ -212,6 +297,9 @@ class Draft:
     reason: str = ""
     tokens: int = 0
     warning: str = ""
+    # вердикты автора с источниками (15.20) — как пришли; чистит их
+    # `factcheck.normalize_verdicts` по пакету поста
+    verdicts: tuple = ()
 
 
 class AuthorFailure(Exception):
@@ -282,27 +370,21 @@ def parse_draft(text: str | None, *, can_skip: bool, tokens: int = 0) -> Draft:
         raise AuthorFailure("в ответе модели нет текста комментария", tokens)
     if len(comment) > MAX_COMMENT_CHARS:
         raise AuthorFailure("комментарий длиннее сообщения Telegram", tokens)
-    return Draft(comment=comment, summary=summary, tokens=tokens)
+    verdicts = data.get("verdicts")
+    return Draft(
+        comment=comment,
+        summary=summary,
+        tokens=tokens,
+        verdicts=tuple(v for v in verdicts if isinstance(v, dict))
+        if isinstance(verdicts, list)
+        else (),
+    )
 
 
 async def _ask(caller, payload: dict) -> tuple[str, int]:
     """Запрос к модели с одним запасным ходом без схемы — как у сводки:
     структурный вывод умеют не все модели OpenRouter."""
-    try:
-        return await caller(payload)
-    except httpx.HTTPStatusError as exc:
-        unsupported = (
-            "response_format" in payload
-            and exc.response is not None
-            and exc.response.status_code in (400, 404, 422)
-            and "response_format" in (exc.response.text or "")
-        )
-        if not unsupported:
-            raise
-        retry = {
-            k: v for k, v in payload.items() if k not in ("response_format", "provider")
-        }
-        return await caller(retry)
+    return await ask_with_schema_fallback(caller, payload)
 
 
 async def compose(
@@ -316,6 +398,7 @@ async def compose(
     can_skip: bool,
     timeout: float = AUTHOR_TIMEOUT,
     content: dict | None = None,
+    schema: dict | None = None,
 ) -> Draft:
     """Попросить автора написать комментарий. Сбой — `AuthorFailure`.
 
@@ -324,7 +407,8 @@ async def compose(
     потолка времени); второй пропуск — сбой.
 
     `content` — своё содержимое запроса вместо «канал + пост»: у ответа на
-    ответ (15.10) это ветка и реплика человека.
+    ответ (15.10) это ветка и реплика человека. `schema` — своя схема
+    ответа (автор с источниками, 15.20) вместо обычной.
     """
     if content is None:
         content = {"канал": channel_title, "пост": post}
@@ -340,7 +424,7 @@ async def compose(
             "json_schema": {
                 "name": "comment",
                 "strict": True,
-                "schema": writer_schema(can_skip=can_skip),
+                "schema": schema or writer_schema(can_skip=can_skip),
             },
         }
         payload["provider"] = {"require_parameters": True}
@@ -531,6 +615,14 @@ def post_link(username: str | None, chat_id: int, post_id: int) -> str:
     return f"https://t.me/c/{bare}/{post_id}"
 
 
+def _labelled(comment: str, evidence: factcheck.Evidence, settings) -> str:
+    """Комментарий автора с источниками: метки — только с номерами пакета
+    этого поста, а при выключенных ссылках — никаких. Так их видит и бот, и
+    журнал; ссылками их делает слой 15.4 при отправке."""
+    links = factcheck.send_links(evidence.to_json(), settings) or {}
+    return keep_labels(comment, links)
+
+
 def _probability(p: float) -> str:
     return f"{p:.2f}".replace(".", ",")
 
@@ -560,6 +652,8 @@ class CommenterPipeline:
         self.notify_failed = notify_failed
         self.author_timeout = author_timeout
         self.rng = rng
+        # транспорт HTTP клиента Tavily (15.20): тест подставляет MockTransport
+        self.tavily_transport = None
 
     # ------------------------------------------------------------------
     # Вход
@@ -812,18 +906,36 @@ class CommenterPipeline:
         if writer is None:
             raise AuthorFailure(self._writer(run)[1])
         run.writer = writer
+        settings = run.settings
+        evidence = await self._evidence(run, writer)
+        checked = evidence is not None and evidence.usable
+        system = writer_system_prompt(settings.writer_prompt, can_skip=can_skip)
+        content = schema = None
+        if checked:
+            assert evidence is not None
+            system = factcheck_system_prompt(
+                settings.factcheck_prompt,
+                can_skip=can_skip,
+                links=settings.factcheck_links,
+            )
+            content = {
+                "канал": run.title,
+                "пост": run.text,
+                **factcheck.author_content(evidence),
+            }
+            schema = writer_schema(can_skip=can_skip, verdicts=True)
         try:
             draft = await compose(
                 writer.caller,
                 provider=writer.provider,
                 model=writer.model,
-                system=writer_system_prompt(
-                    run.settings.writer_prompt, can_skip=can_skip
-                ),
+                system=system,
                 post=run.text,
                 channel_title=run.title,
                 can_skip=can_skip,
                 timeout=self.author_timeout,
+                content=content,
+                schema=schema,
             )
         except AuthorFailure as failure:
             await self._tokens(run, failure.tokens)
@@ -831,7 +943,47 @@ class CommenterPipeline:
         await self._tokens(run, draft.tokens)
         if draft.warning:
             run.notes.append(draft.warning)
+        if checked and not draft.skip:
+            assert evidence is not None and run.entry is not None
+            data = evidence.to_json()
+            data["verdicts"] = factcheck.normalize_verdicts(
+                list(draft.verdicts), evidence
+            )
+            run.entry.factcheck_json = data
+            draft = replace(draft, comment=_labelled(draft.comment, evidence, settings))
+            if not draft.comment:
+                raise AuthorFailure("в комментарии одни метки источников", draft.tokens)
         return draft
+
+    async def _evidence(self, run: _Run, writer: _Writer) -> factcheck.Evidence | None:
+        """Пакет доказательств поста (15.19) — или None, если проверка
+        выключена. Пакет уже в строке (повтор шага) — берётся оттуда, без
+        нового поиска. Сбой, лимит, нет ключа — пакет с причиной и пометка
+        в журнале строки: комментарий пишется без проверки."""
+        entry = run.entry
+        if not run.settings.factcheck_enabled or entry is None:
+            return None
+        if entry.factcheck_json is not None:
+            return factcheck.Evidence.from_json(entry.factcheck_json)
+        links = run.payload.get("links")
+        if not isinstance(links, list):
+            links = factcheck.post_links(run.text)
+        evidence = await factcheck.gather_evidence(
+            post=run.text,
+            links=links,
+            api_key=self._secrets(run).get("tavily_api_key"),
+            caller=writer.caller,
+            provider=writer.provider,
+            model=writer.model,
+            max_claims=run.settings.factcheck_max_claims,
+            transport=self.tavily_transport,
+        )
+        entry.factcheck_json = evidence.to_json()
+        if evidence.reason is not None:
+            run.notes.append(f"Проверка фактов не выполнена: {evidence.reason_text}")
+        await self._tokens(run, evidence.tokens)
+        await run.db.commit()
+        return evidence
 
     async def _tokens(self, run: _Run, tokens: int) -> None:
         if tokens <= 0:
@@ -917,6 +1069,7 @@ class CommenterPipeline:
             text=entry.comment_text or "",
             channel_username=run.username,
             alert=self.alert,
+            allowed_links=factcheck.send_links(entry.factcheck_json, run.settings),
         )
         if not result.ok:
             return await self._refused(run, result, STAGE_PUBLISH)
@@ -998,6 +1151,7 @@ class CommenterPipeline:
             entry=entry,
             text=entry.comment_text or "",
             alert=self.alert,
+            allowed_links=factcheck.send_links(entry.factcheck_json, run.settings),
         )
         if result.ok:
             await self._finish(run)

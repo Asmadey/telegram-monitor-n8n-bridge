@@ -34,7 +34,7 @@ import asyncio
 import datetime
 import logging
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,7 +45,7 @@ from telethon import errors
 from app.db import TenantRepo
 from app.models import CommenterSettings, CommentLog, TelegramAccount
 from app.services.alerts import alert_owner
-from app.services.content_guard import forbidden_content
+from app.services.content_guard import forbidden_content, keep_labels, render_labels
 from app.services.tg_pool import flood_guarded_call
 
 logger = logging.getLogger(__name__)
@@ -366,8 +366,13 @@ async def _gate(
     text: str,
     now: datetime.datetime,
     count_quota: bool,
+    allowed_links: Mapping[int, str] | None = None,
 ) -> OutboundResult | None:
-    """Заслоны до вызова Telegram — по порядку от широкого к узкому."""
+    """Заслоны до вызова Telegram — по порядку от широкого к узкому.
+
+    Запреты в тексте проверяются на тексте БЕЗ разрешённых гиперссылок
+    (15.20): метки источников `[N]` вырезаны, адресов в них нет; адрес,
+    написанный моделью руками, остаётся и даёт отказ."""
     until = _aware(settings.paused_until)
     if until is not None and is_paused(settings, now):
         return _refuse(
@@ -394,10 +399,33 @@ async def _gate(
             return _refuse(
                 QUOTA, f"суточный лимит {settings.daily_limit} сообщений исчерпан"
             )
-    reason = forbidden_content(text)
+    reason = forbidden_content(outgoing(text, allowed_links)[0])
     if reason:
         return _refuse(FORBIDDEN_CONTENT, reason)
     return None
+
+
+def outgoing(
+    text: str, allowed_links: Mapping[int, str] | None
+) -> tuple[str, str | None]:
+    """Что проверять и что отправлять: (текст без меток, HTML или None).
+
+    `allowed_links` None — проверки фактов нет: текст дословно, как до 15.20.
+    Иначе — разрешённые ссылки ЭТОГО поста по номерам источников (пустые —
+    ссылки выключены): метки вырезаются, валидные становятся
+    `<a href>(источник)</a>` в HTML, где прочий текст экранирован."""
+    if allowed_links is None:
+        return text, None
+    return render_labels(text, allowed_links)
+
+
+def journal_text(text: str, allowed_links: Mapping[int, str] | None) -> str:
+    """Текст для журнала: с метками `[N]` только тех источников, что ушли
+    ссылками (по ним и пакету строки видно, куда вела каждая); ссылки
+    выключены — ровно отправленный текст без меток."""
+    if allowed_links is None:
+        return text
+    return keep_labels(text, allowed_links)
 
 
 def _pause_on_peer_flood(db, settings: CommenterSettings, user_id: int, alert):
@@ -437,16 +465,21 @@ async def publish_comment(
     now: datetime.datetime | None = None,
     alert=alert_owner,
     timeout: float = SEND_TIMEOUT,
+    allowed_links: Mapping[int, str] | None = None,
 ) -> OutboundResult:
     """Опубликовать комментарий под постом `entry` (строка из `claim_post`).
 
     `placeholder=True` — это заготовка способа Б: текст ложится в
     `placeholder_text`, готовый текст потом приходит правкой.
+    `allowed_links` — разрешённые ссылки проверки фактов (`outgoing`).
     Исход пишется в `entry`; задержку выдерживает вызывающий (`pick_delay`).
     """
+    plain, markup = outgoing(text, allowed_links)
 
     async def _send():
-        return await gateway.send_comment(client, channel, entry.post_id, text)
+        return await gateway.send_comment(
+            client, channel, entry.post_id, markup or plain, html=markup is not None
+        )
 
     return await _publish(
         db,
@@ -459,6 +492,7 @@ async def publish_comment(
         now=now,
         alert=alert,
         timeout=timeout,
+        allowed_links=allowed_links,
     )
 
 
@@ -474,6 +508,7 @@ async def publish_reply(
     now: datetime.datetime | None = None,
     alert=alert_owner,
     timeout: float = SEND_TIMEOUT,
+    allowed_links: Mapping[int, str] | None = None,
 ) -> OutboundResult:
     """Ответить человеку в группе обсуждения (15.10): строка `kind='reply'`
     из `claim_post` знает группу и id его сообщения.
@@ -487,9 +522,12 @@ async def publish_reply(
             TELEGRAM_ERROR, "отвечать некуда: не известно сообщение человека"
         )
     chat_id, reply_to = entry.discussion_chat_id, entry.reply_to_message_id
+    plain, markup = outgoing(text, allowed_links)
 
     async def _send():
-        return await gateway.send_reply(client, chat_id, reply_to, text)
+        return await gateway.send_reply(
+            client, chat_id, reply_to, markup or plain, html=markup is not None
+        )
 
     return await _publish(
         db,
@@ -502,6 +540,7 @@ async def publish_reply(
         now=now,
         alert=alert,
         timeout=timeout,
+        allowed_links=allowed_links,
     )
 
 
@@ -517,9 +556,14 @@ async def _publish(
     now: datetime.datetime | None,
     alert,
     timeout: float,
+    allowed_links: Mapping[int, str] | None = None,
 ) -> OutboundResult:
     """Общая часть публикации нового сообщения: заслоны, отметка попытки,
-    вызов под `guarded_call`, исход в строку журнала."""
+    вызов под `guarded_call`, исход в строку журнала.
+
+    В журнал ложится текст с метками `[N]`, если ушли ссылки на источники
+    (по ним и пакету строки видно, куда вела каждая), иначе — ровно
+    отправленный текст."""
     now = now or _utcnow()
     if (
         entry.sent_at is not None
@@ -535,6 +579,7 @@ async def _publish(
         text=text,
         now=now,
         count_quota=True,
+        allowed_links=allowed_links,
     )
     if refusal is not None:
         if refusal.refusal != FLOOD_WAIT:
@@ -574,9 +619,9 @@ async def _publish(
     entry.comment_url = url
     entry.error = None
     if placeholder:
-        entry.placeholder_text = text
+        entry.placeholder_text = outgoing(text, allowed_links)[0]
     else:
-        entry.comment_text = text
+        entry.comment_text = journal_text(text, allowed_links)
     posted = _aware(entry.post_date)
     # «от поста до сообщения» — мера скорости комментария; у ответа она
     # ничего не значит (он ждёт человека, а не пост)
@@ -602,6 +647,7 @@ async def edit_comment(
     now: datetime.datetime | None = None,
     alert=alert_owner,
     timeout: float = SEND_TIMEOUT,
+    allowed_links: Mapping[int, str] | None = None,
 ) -> OutboundResult:
     """Заменить опубликованное сообщение `entry` текстом `text`.
 
@@ -626,6 +672,7 @@ async def edit_comment(
         text=text,
         now=now,
         count_quota=False,
+        allowed_links=allowed_links,
     )
     if refusal is not None:
         if refusal.refusal != FLOOD_WAIT:
@@ -634,10 +681,13 @@ async def edit_comment(
         return refusal
 
     chat_id, message_id = entry.discussion_chat_id, entry.comment_message_id
+    plain, markup = outgoing(text, allowed_links)
 
     async def _edit():
         try:
-            return await gateway.edit_comment(client, chat_id, message_id, text)
+            return await gateway.edit_comment(
+                client, chat_id, message_id, markup or plain, html=markup is not None
+            )
         except errors.MessageNotModifiedError:
             return True  # тот же текст уже стоит — правка не нужна
 
@@ -657,7 +707,7 @@ async def edit_comment(
         return failure
 
     entry.status = "replaced"
-    entry.comment_text = text
+    entry.comment_text = journal_text(text, allowed_links)
     entry.error = None
     await db.commit()
     return OutboundResult(

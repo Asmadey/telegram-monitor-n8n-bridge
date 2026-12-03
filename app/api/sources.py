@@ -33,8 +33,13 @@ from app.models import (
     MonitorChannel,
     SentMessage,
 )
+from app.services import factcheck
 from app.services.channels import CHECK_OK, normalize_channel_target
-from app.services.commenter_prompts import DEFAULT_REPLY_PROMPT, DEFAULT_WRITER_PROMPT
+from app.services.commenter_prompts import (
+    DEFAULT_FACTCHECK_PROMPT,
+    DEFAULT_REPLY_PROMPT,
+    DEFAULT_WRITER_PROMPT,
+)
 from app.services.content_guard import forbidden_content
 from app.services.decisions import (
     MAX_CATEGORY_LEN,
@@ -94,6 +99,11 @@ COMMENTER_DEFAULTS: dict[str, Any] = {
     "delay_max_seconds": 8,
     "replies_enabled": False,
     "replies_prompt": "",
+    # проверка фактов (15.22): умолчания — как у колонок ревизии 0030
+    "factcheck_enabled": False,
+    "factcheck_links": False,
+    "factcheck_max_claims": factcheck.DEFAULT_CLAIMS,
+    "factcheck_prompt": "",
 }
 
 # Тексты под полями формы (15.11). Живут здесь, а не в скрипте: одна точка
@@ -116,6 +126,21 @@ HINT_REPLIES_PROMPT = (
     "наших сообщений, в общий суточный лимит. Показан шаблон платформы; пусто — "
     "действует он. Запреты ссылок, @упоминаний и телефонов и формат ответа "
     "система добавляет сама."
+)
+HINT_FACTCHECK_PROMPT = (
+    "Каким тоном писать комментарий, сверившись с источниками: ирония, "
+    "скепсис, вежливое расхождение. Показан шаблон платформы; пусто — действует "
+    "он. Вердикты, метки источников, запреты ссылок, @упоминаний и телефонов и "
+    "формат ответа система добавляет сама. Каждое утверждение — поиск Tavily "
+    "(1 кредит)."
+)
+HINT_FACTCHECK_LINKS = (
+    "Вместо метки источника в комментарии встанет ссылка «(источник)» — только "
+    "на страницу, найденную проверкой. Выключено — источник назван словами."
+)
+HINT_NO_TAVILY = "Добавьте ключ Tavily на «Интеграции»"
+HINT_FACTCHECK_LINKS_OFF = (
+    "Ссылки на источники ставятся только при включённой проверке фактов"
 )
 HINT_DAILY_LIMIT = "больше 20–30 в сутки повышает риск ограничений от Telegram"
 HINT_DELAY = (
@@ -150,6 +175,12 @@ class CommenterFields(BaseModel):
     delay_max_seconds: int | None = Field(default=None, ge=0, le=MAX_INT)
     replies_enabled: bool | None = None
     replies_prompt: str | None = None
+    factcheck_enabled: bool | None = None
+    factcheck_links: bool | None = None
+    factcheck_max_claims: int | None = Field(
+        default=None, ge=factcheck.MIN_CLAIMS, le=factcheck.MAX_CLAIMS
+    )
+    factcheck_prompt: str | None = None
 
 
 class ChannelCreate(BaseModel):
@@ -286,9 +317,11 @@ async def _cabinet_can(repo: TenantRepo) -> dict[str, dict[str, Any]]:
         sender.isdigit() and int(sender) > 0
     )
     precheck = bool(secrets.get("openrouter_api_key"))
+    tavily = bool((secrets.get("tavily_api_key") or "").strip())
     return {
         "approve": {"ok": approve, "hint": "" if approve else HINT_NO_BOT},
         "precheck": {"ok": precheck, "hint": "" if precheck else HINT_NO_OPENROUTER},
+        "factcheck": {"ok": tavily, "hint": "" if tavily else HINT_NO_TAVILY},
     }
 
 
@@ -374,7 +407,32 @@ def _apply_commenter(
     if req.precheck_enabled and (creating or not settings.precheck_enabled):
         if not can["precheck"]["ok"]:
             raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
+    # Проверка фактов (15.22) — тем же правилом: ключ Tavily сверяется, когда
+    # её ВКЛЮЧАЮТ. Ссылки — только при проверке: без пакета им неоткуда взять
+    # адрес. Проверку выключили, о ссылках не сказали — гаснут и они.
+    if req.factcheck_enabled and (creating or not settings.factcheck_enabled):
+        if not can["factcheck"]["ok"]:
+            raise HTTPException(status_code=400, detail=HINT_NO_TAVILY)
+    enabled = (
+        settings.factcheck_enabled
+        if req.factcheck_enabled is None
+        else req.factcheck_enabled
+    )
+    if req.factcheck_links and not enabled:
+        raise HTTPException(status_code=400, detail=HINT_FACTCHECK_LINKS_OFF)
     values: dict[str, Any] = {}
+    if req.factcheck_enabled is not None:
+        values["factcheck_enabled"] = req.factcheck_enabled
+        if not req.factcheck_enabled and req.factcheck_links is None:
+            values["factcheck_links"] = False
+    if req.factcheck_links is not None:
+        values["factcheck_links"] = req.factcheck_links
+    if req.factcheck_max_claims is not None:
+        values["factcheck_max_claims"] = req.factcheck_max_claims
+    if req.factcheck_prompt is not None:
+        values["factcheck_prompt"] = _own_prompt(
+            req.factcheck_prompt, DEFAULT_FACTCHECK_PROMPT, "Промпт проверки фактов"
+        )
     if req.mode is not None:
         values["mode"] = req.mode
     if req.precheck_enabled is not None:
@@ -730,6 +788,9 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
         "sent_at": row.sent_at,
         "latency_ms": row.latency_ms,
         "error": row.error,
+        # проверка фактов (15.21): вердикты и источники — отчётом, а не сырым
+        # пакетом (фрагменты страниц окну не нужны)
+        "factcheck": factcheck.report(row.factcheck_json),
     }
 
 
@@ -741,10 +802,19 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
         **COMMENTER_DEFAULTS,
         "writer_prompt": DEFAULT_WRITER_PROMPT,
         "replies_prompt": DEFAULT_REPLY_PROMPT,
+        "factcheck_prompt": DEFAULT_FACTCHECK_PROMPT,
+        # Объект, а не список: список в корне ответа свип изоляции
+        # (test_30) принимает за списочный маршрут с чужими данными.
+        "factcheck_max_claims_range": {
+            "min": factcheck.MIN_CLAIMS,
+            "max": factcheck.MAX_CLAIMS,
+        },
         "hints": {
             "skip_categories": HINT_SKIP_CATEGORIES,
             "writer_prompt": HINT_WRITER_PROMPT,
             "replies_prompt": HINT_REPLIES_PROMPT,
+            "factcheck_prompt": HINT_FACTCHECK_PROMPT,
+            "factcheck_links": HINT_FACTCHECK_LINKS,
             "daily_limit": HINT_DAILY_LIMIT,
             "delay": HINT_DELAY,
             "writer_model": HINT_MODEL,

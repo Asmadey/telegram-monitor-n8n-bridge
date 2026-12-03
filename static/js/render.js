@@ -370,6 +370,12 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
   const mode = s.mode || (approveOk ? 'approve' : 'auto');
   const approveOff = !approveOk && mode !== 'approve';
   const precheckOn = Boolean(s.precheck_enabled);
+  // Проверка фактов (15.22): без ключа Tavily тумблер не включить — но
+  // сохранённую включённой можно выключить. Ссылки — только при проверке.
+  const factcheckOk = Boolean(can.factcheck && can.factcheck.ok);
+  const factcheckOn = Boolean(s.factcheck_enabled);
+  const r = d.factcheck_max_claims_range || {};
+  const range = [numberOr(r.min, 1), numberOr(r.max, 5)];
   const categories = typeof s.skip_categories === 'string'
     ? s.skip_categories
     : (d.skip_categories || '');
@@ -423,6 +429,16 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
     </div>
     ${raw(switchField('replies_enabled', 'Отвечать на ответы', Boolean(s.replies_enabled), false, ''))}
     ${raw(pencilField('replies_prompt', 'Промпт ответов', s.replies_prompt || d.replies_prompt || '', hints.replies_prompt || '', 4))}
+    ${raw(switchField('factcheck_enabled', 'Проверка фактов в интернете', factcheckOn, !factcheckOk && !factcheckOn,
+      'Перед комментарием модель выделяет утверждения поста, Tavily ищет по ним источники, и комментарий пишется с учётом найденного. Вердикты видны в боте и журнале.'))}
+    ${factcheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0" data-factcheck-hint>${(can.factcheck && can.factcheck.hint) || ''}</p>`)}
+    ${raw(switchField('factcheck_links', 'Ссылки на источники в комментарии', factcheckOn && Boolean(s.factcheck_links), !factcheckOn, hints.factcheck_links || ''))}
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Сколько утверждений проверять</span>
+      <input type="number" data-cf="factcheck_max_claims" min="${range[0]}" max="${range[1]}" step="1" value="${numberOr(s.factcheck_max_claims, numberOr(d.factcheck_max_claims, 3))}" class="u-mt-xs">
+      <p class="u-fs-caption u-c-mute u-mt-xs">От ${range[0]} до ${range[1]}: каждое — поиск Tavily (1 кредит).</p>
+    </div>
+    ${raw(pencilField('factcheck_prompt', 'Промпт проверки фактов', s.factcheck_prompt || d.factcheck_prompt || '', hints.factcheck_prompt || '', 5))}
   `;
 }
 
@@ -493,6 +509,34 @@ function formatSeconds(ms) {
   return `${(ms / 1000).toFixed(1).replace('.', ',')} с`;
 }
 
+// Адрес источника проверки фактов: только http(s). Его кладёт воркер из
+// пакета Tavily, но журнал читает и n8n — `javascript:` ссылкой не станет.
+function webUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
+}
+
+// Блок «Проверка фактов» строки журнала (15.21): ✅/❌/⚠️/❔ по утверждению,
+// пояснение и ссылки на источники; сбой — причина. Как в боте владельца.
+export function factcheckMarkup(fc) {
+  if (!fc || typeof fc !== 'object') return '';
+  if (!fc.ok) {
+    return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="failed"><span class="u-c-mute">Проверка фактов не выполнена:</span> ${fc.reason || ''}</div>`);
+  }
+  const items = Array.isArray(fc.items) ? fc.items : [];
+  if (!items.length) {
+    return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="empty"><span class="u-c-mute">Проверка фактов:</span> проверяемых утверждений в посте нет</div>`);
+  }
+  const rows = items.map((item) => {
+    const links = (Array.isArray(item.sources) ? item.sources : [])
+      .filter((source) => webUrl(source.url))
+      .map((source) => html`<a href="${webUrl(source.url)}" target="_blank" rel="noopener noreferrer" title="${source.title || ''}">[${source.n}]</a>`)
+      .join(' ');
+    const note = item.note ? ` — ${item.note}` : '';
+    return html`<div title="${item.word || ''}">${item.icon || '❔'} ${item.claim || ''}${note} ${raw(links)}</div>`;
+  }).join('');
+  return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="ok"><span class="u-c-mute">Проверка фактов:</span>${raw(rows)}</div>`);
+}
+
 // Строка журнала Комментатора в окне источника.
 export function commentLogRowMarkup(entry) {
   const e = entry || {};
@@ -519,6 +563,7 @@ export function commentLogRowMarkup(entry) {
       ${line('Причина пропуска', e.skip_reason)}
       ${line('Заготовка', e.placeholder_text)}
       ${line('Текст', e.comment_text)}
+      ${factcheckMarkup(e.factcheck)}
       ${line('Ошибка', e.error, 'u-c-accent-red')}
       <div class="u-d-flex u-items-center u-gap-md u-mt-xs u-fs-caption u-wrap-wrap">
         ${postUrl ? raw(html`<a href="${postUrl}" target="_blank" rel="noopener noreferrer">Открыть пост</a>`) : ''}

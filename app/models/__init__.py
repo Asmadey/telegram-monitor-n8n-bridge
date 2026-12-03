@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -735,6 +736,22 @@ class CommenterSettings(Base):
     replies_prompt: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
     )
+    # Проверка фактов (15.20): Tavily ищет по утверждениям поста, автор пишет
+    # с вердиктами. Ссылки «(источник)» в комментарии — отдельный тумблер:
+    # без него в тексте нет ни адресов, ни меток. Пустой промпт — умолчание
+    # платформы (`commenter_prompts.DEFAULT_FACTCHECK_PROMPT`).
+    factcheck_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    factcheck_links: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    factcheck_max_claims: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    factcheck_prompt: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
     # пауза (лимит Telegram, бан в группе): до какого момента не писать и почему
     paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pause_reason: Mapped[str | None] = mapped_column(String(64))
@@ -755,6 +772,10 @@ class CommenterSettings(Base):
         CheckConstraint(
             "delay_min_seconds >= 0 AND delay_min_seconds <= delay_max_seconds",
             name="ck_commenter_settings_delay",
+        ),
+        CheckConstraint(
+            "factcheck_max_claims >= 1 AND factcheck_max_claims <= 5",
+            name="ck_commenter_settings_factcheck_max_claims",
         ),
     )
 
@@ -832,6 +853,11 @@ class CommentLog(Base):
     reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
     reply_to_sender_id: Mapped[int | None] = mapped_column(BigInteger)
     reply_to_text: Mapped[str | None] = mapped_column(Text)
+    # Проверка фактов (15.20): утверждения, источники пакета `[1]..[K]`,
+    # вердикты автора, причина сбоя, кредиты Tavily — `factcheck.Evidence`.
+    # Ответы на ответы берут пакет отсюда, у корня ветки (без нового поиска),
+    # а код подставляет в «(источник)» только адреса из него.
+    factcheck_json: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_now
     )

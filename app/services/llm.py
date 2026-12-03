@@ -534,3 +534,29 @@ def ollama_caller(*, api_key: str, model: str, transport=None):
             return _completion(resp.json())
 
     return caller
+
+
+async def ask_with_schema_fallback(caller, payload: dict) -> tuple[str, int]:
+    """Запрос к модели с одним запасным ходом без схемы.
+
+    Структурный вывод (`response_format`) умеют не все модели OpenRouter: на
+    400/404/422 с упоминанием `response_format` запрос повторяется без схемы
+    и без `provider.require_parameters` — ответ тогда разбирается терпимо.
+    Общий для автора Комментатора (15.8), бота (15.9) и выделения
+    утверждений проверки фактов (15.19).
+    """
+    try:
+        return await caller(payload)
+    except httpx.HTTPStatusError as exc:
+        unsupported = (
+            "response_format" in payload
+            and exc.response is not None
+            and exc.response.status_code in (400, 404, 422)
+            and "response_format" in (exc.response.text or "")
+        )
+        if not unsupported:
+            raise
+        retry = {
+            k: v for k, v in payload.items() if k not in ("response_format", "provider")
+        }
+        return await caller(retry)
