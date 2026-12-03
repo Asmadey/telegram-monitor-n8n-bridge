@@ -50,7 +50,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 from telethon import utils
 
 from app.db import TenantRepo
@@ -80,6 +79,7 @@ from app.services.llm import (
     active_api_key,
     active_model,
     active_provider,
+    ask_with_schema_fallback,
     llm_caller_for,
     model_provider,
 )
@@ -288,21 +288,7 @@ def parse_draft(text: str | None, *, can_skip: bool, tokens: int = 0) -> Draft:
 async def _ask(caller, payload: dict) -> tuple[str, int]:
     """Запрос к модели с одним запасным ходом без схемы — как у сводки:
     структурный вывод умеют не все модели OpenRouter."""
-    try:
-        return await caller(payload)
-    except httpx.HTTPStatusError as exc:
-        unsupported = (
-            "response_format" in payload
-            and exc.response is not None
-            and exc.response.status_code in (400, 404, 422)
-            and "response_format" in (exc.response.text or "")
-        )
-        if not unsupported:
-            raise
-        retry = {
-            k: v for k, v in payload.items() if k not in ("response_format", "provider")
-        }
-        return await caller(retry)
+    return await ask_with_schema_fallback(caller, payload)
 
 
 async def compose(

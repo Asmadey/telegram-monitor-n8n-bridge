@@ -94,6 +94,7 @@ from app.models import (
     MonitorChannel,
     TelegramAccount,
 )
+from app.services.factcheck import post_links
 from app.services.jobs import (
     STATUS_FAILED,
     STATUS_PENDING,
@@ -592,6 +593,9 @@ class CommenterListener:
             )
             return 0
         text = post_text(message)
+        # Ссылки поста — кодом и сразу (15.19): скрытый адрес слова-ссылки
+        # живёт в сущностях сообщения, а в задачу уходит только текст.
+        links = post_links(text, getattr(message, "entities", None))
         post_date = _aware(message.date)
         # skip_reason пост без даты уже отсёк; без id адресовать нечего
         if post_date is None or not isinstance(post_id, int):
@@ -623,6 +627,7 @@ class CommenterListener:
                             "post_id": post_id,
                             "post_date": post_date.isoformat(),
                             "text": text,
+                            "links": links,
                             "channel_username": target["channel_username"],
                         },
                     )
