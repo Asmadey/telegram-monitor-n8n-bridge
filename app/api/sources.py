@@ -33,6 +33,7 @@ from app.models import (
     MonitorChannel,
     SentMessage,
 )
+from app.services import factcheck
 from app.services.channels import CHECK_OK, normalize_channel_target
 from app.services.commenter_prompts import DEFAULT_REPLY_PROMPT, DEFAULT_WRITER_PROMPT
 from app.services.content_guard import forbidden_content
@@ -730,6 +731,9 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
         "sent_at": row.sent_at,
         "latency_ms": row.latency_ms,
         "error": row.error,
+        # проверка фактов (15.21): вердикты и источники — отчётом, а не сырым
+        # пакетом (фрагменты страниц окну не нужны)
+        "factcheck": factcheck.report(row.factcheck_json),
     }
 
 

@@ -51,7 +51,7 @@ from app.models import (
 )
 from app.services import bot_api, factcheck
 from app.services.alerts import alert_owner
-from app.services.content_guard import forbidden_content, strip_labels
+from app.services.content_guard import forbidden_content, keep_labels, strip_labels
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
 from app.services.llm import _add_tokens
@@ -80,6 +80,10 @@ MAX_INPUT_CHARS = 4100
 # Запас под разметку в сообщении бота (лимит Telegram — 4096 символов).
 SUMMARY_SHOWN = 800
 COMMENT_SHOWN = 3000
+# Блок «Проверка фактов» (15.21): до 5 утверждений с пояснением и ссылками;
+# сверх бюджета строки отбрасываются целиком — разметку не режем посередине.
+FACTCHECK_SHOWN = 1500
+FACTCHECK_CLAIM_SHOWN = 200
 
 EVENT_REJECTED = "COMMENTER_REJECTED"  # владелец нажал «Отклонить»
 
@@ -183,6 +187,9 @@ def approval_text(entry: CommentLog, *, hint: bool = True) -> str:
     comment = entry.comment_text or ""
     shown = comment if len(comment) <= COMMENT_SHOWN else comment[:COMMENT_SHOWN] + "…"
     lines += ["", "<b>Предлагаемый комментарий:</b>", esc(shown)]
+    block = factcheck_block(entry.factcheck_json)
+    if block:
+        lines += ["", block]
     if hint and _placeholder_hangs(entry):
         lines += [
             "",
@@ -207,6 +214,43 @@ async def package_of(db, entry: CommentLog) -> dict | None:
         )
     ).first()
     return root.factcheck_json if root is not None else None
+
+
+def factcheck_block(data: Any) -> str:
+    """Блок «Проверка фактов» сообщения на подтверждение (15.21): строка на
+    утверждение — ✅/❌/⚠️/❔, утверждение, пояснение и ссылки на источники
+    `[N]`. Ссылки владельцу — всегда, как бы ни стоял тумблер ссылок в
+    комментарии; всё пришедшее извне экранировано. Сбой — причина."""
+    esc = html.escape
+    found = factcheck.report(data)
+    if found is None:
+        return ""
+    if not found["ok"]:
+        return f"<b>Проверка фактов не выполнена:</b> {esc(found['reason'])}"
+    if not found["items"]:
+        return "<b>Проверка фактов:</b> проверяемых утверждений в посте нет"
+    lines = ["<b>Проверка фактов</b>"]
+    used = len(lines[0])
+    for item in found["items"]:
+        claim = item["claim"]
+        if len(claim) > FACTCHECK_CLAIM_SHOWN:
+            claim = claim[:FACTCHECK_CLAIM_SHOWN] + "…"
+        line = f"{item['icon']} {esc(claim)}"
+        note = item["note"][:FACTCHECK_CLAIM_SHOWN]
+        if note:
+            line += f" — <i>{esc(note)}</i>"
+        anchors = " ".join(
+            f'<a href="{esc(source["url"])}">[{source["n"]}]</a>'
+            for source in item["sources"]
+        )
+        if anchors:
+            line += " " + anchors
+        if used + len(line) > FACTCHECK_SHOWN:
+            lines.append("…")
+            break
+        lines.append(line)
+        used += len(line)
+    return "\n".join(lines)
 
 
 def _note(entry: CommentLog, text: str) -> None:
@@ -719,7 +763,7 @@ class CommenterBot:
                     "или начните с «=», чтобы отправить текст дословно.",
                 )
                 return
-        reason = forbidden_content(text)
+        reason = forbidden_content(strip_labels(text))
         if not text:
             reason = "пустой текст"
         elif len(text) > MAX_COMMENT_CHARS:
@@ -739,12 +783,14 @@ class CommenterBot:
     async def _rewrite(self, db, entry: CommentLog, instruction: str, llm_caller):
         """LLM переписывает черновик с учётом указания владельца."""
         from app.services.commenter_pipeline import (
+            DEFAULT_FACTCHECK_PROMPT,
             DEFAULT_REPLY_PROMPT,
             DEFAULT_WRITER_PROMPT,
             PLATFORM_RULES,
             AuthorFailure,
             _ask,
             _reason,
+            factcheck_rules,
             parse_draft,
             resolve_writer,
         )
@@ -767,12 +813,21 @@ class CommenterBot:
                 )
             ).first()
         reply = _is_reply(entry)
+        # тот же пакет источников, что у черновика (15.21): без нового поиска
+        package = await package_of(db, entry)
+        links = factcheck.send_links(package, settings) if settings else None
+        rules = PLATFORM_RULES
         if reply:
             head = ((settings.replies_prompt if settings else "") or "").strip()
             head = head or DEFAULT_REPLY_PROMPT
+        elif links is not None:
+            head = ((settings.factcheck_prompt if settings else "") or "").strip()
+            head = head or DEFAULT_FACTCHECK_PROMPT
         else:
             head = ((settings.writer_prompt if settings else "") or "").strip()
             head = head or DEFAULT_WRITER_PROMPT
+        if links is not None:
+            rules = factcheck_rules(links=bool(links), verdicts=False)
         # тот же выбор модели, что у комментария и ответа (15.14): модель
         # источника — только для её провайдера, иначе модель кабинета
         writer, problem = resolve_writer(integration, settings, secrets, llm_caller)
@@ -781,12 +836,18 @@ class CommenterBot:
         if writer.note and writer.note not in (entry.error or ""):
             _note(entry, writer.note)
         provider, caller = writer.provider, writer.caller
-        content = {
+        content: dict[str, Any] = {
             "канал": entry.chat_title or "",
             "суть поста": entry.post_summary or "",
         }
         if reply:
             content["ответ собеседника"] = entry.reply_to_text or ""
+        evidence = factcheck.Evidence.from_json(package) if links is not None else None
+        if evidence is not None:
+            content.update(factcheck.author_content(evidence))
+            content["вердикты"] = factcheck.normalize_verdicts(
+                evidence.verdicts, evidence
+            )
         content["черновик"] = entry.comment_text or ""
         content["указание владельца"] = instruction
         payload: dict[str, Any] = {
@@ -794,7 +855,7 @@ class CommenterBot:
             "messages": [
                 {
                     "role": "system",
-                    "content": f"{head}\n\n{PLATFORM_RULES}\n\n{REWRITE_CONTRACT}",
+                    "content": f"{head}\n\n{rules}\n\n{REWRITE_CONTRACT}",
                 },
                 {
                     "role": "user",
@@ -846,4 +907,4 @@ class CommenterBot:
                     chat_title=entry.chat_title or "",
                 )
                 await db.commit()
-        return draft.comment
+        return draft.comment if links is None else keep_labels(draft.comment, links)

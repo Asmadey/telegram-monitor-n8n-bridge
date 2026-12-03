@@ -610,3 +610,63 @@ def send_links(data: Any, settings: Any) -> Mapping[int, str] | None:
         getattr(settings, "factcheck_links", False)
     )
     return evidence.links_by_number() if on else {}
+
+
+# --------------------------------------------------------------------------
+# Отчёт для владельца: бот и журнал (15.21)
+# --------------------------------------------------------------------------
+
+
+def report(data: Any) -> dict | None:
+    """Пакет строки → отчёт «Проверка фактов» для бота и журнала.
+
+    None — проверки не было. `ok` False — не выполнена, `reason` — почему.
+    Иначе `items`: по утверждению — вердикт, значок, пояснение и источники
+    (номер, адрес, заголовок). Владельцу адреса показываются всегда, как бы
+    ни стоял тумблер ссылок в комментарии. Вердикты чистятся заново: строку
+    мог записать не конвейер."""
+    evidence = Evidence.from_json(data)
+    if evidence is None:
+        return None
+    if evidence.reason is not None:
+        return {"ok": False, "reason": evidence.reason_text, "items": []}
+    by_n = {source.n: source for source in evidence.sources}
+
+    def _sources(numbers: Iterable[int]) -> list[dict]:
+        return [
+            {"n": n, "url": by_n[n].url, "title": by_n[n].title or _host(by_n[n].url)}
+            for n in numbers
+            if n in by_n
+        ]
+
+    items: list[dict] = []
+    judged: set[str] = set()
+    for verdict in normalize_verdicts(evidence.verdicts, evidence):
+        judged.add(verdict["claim"])
+        items.append(
+            {
+                "claim": verdict["claim"],
+                "verdict": verdict["verdict"],
+                "icon": VERDICT_ICONS[verdict["verdict"]],
+                "word": VERDICT_WORDS[verdict["verdict"]],
+                "note": verdict["note"],
+                "sources": _sources(verdict["sources"]),
+            }
+        )
+    for index, claim in enumerate(evidence.claims):
+        if claim.claim in judged:
+            continue
+        # автор вердикта не дал (пропустил пост, ответ не JSON): утверждение
+        # видно с найденным по нему — судить владельцу
+        bound = [s.n for s in evidence.sources if index in s.claims]
+        items.append(
+            {
+                "claim": claim.claim,
+                "verdict": "no_data",
+                "icon": VERDICT_ICONS["no_data"],
+                "word": "без вердикта",
+                "note": "",
+                "sources": _sources(bound),
+            }
+        )
+    return {"ok": True, "reason": "", "items": items}

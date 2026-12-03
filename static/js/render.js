@@ -493,6 +493,34 @@ function formatSeconds(ms) {
   return `${(ms / 1000).toFixed(1).replace('.', ',')} с`;
 }
 
+// Адрес источника проверки фактов: только http(s). Его кладёт воркер из
+// пакета Tavily, но журнал читает и n8n — `javascript:` ссылкой не станет.
+function webUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
+}
+
+// Блок «Проверка фактов» строки журнала (15.21): ✅/❌/⚠️/❔ по утверждению,
+// пояснение и ссылки на источники; сбой — причина. Как в боте владельца.
+export function factcheckMarkup(fc) {
+  if (!fc || typeof fc !== 'object') return '';
+  if (!fc.ok) {
+    return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="failed"><span class="u-c-mute">Проверка фактов не выполнена:</span> ${fc.reason || ''}</div>`);
+  }
+  const items = Array.isArray(fc.items) ? fc.items : [];
+  if (!items.length) {
+    return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="empty"><span class="u-c-mute">Проверка фактов:</span> проверяемых утверждений в посте нет</div>`);
+  }
+  const rows = items.map((item) => {
+    const links = (Array.isArray(item.sources) ? item.sources : [])
+      .filter((source) => webUrl(source.url))
+      .map((source) => html`<a href="${webUrl(source.url)}" target="_blank" rel="noopener noreferrer" title="${source.title || ''}">[${source.n}]</a>`)
+      .join(' ');
+    const note = item.note ? ` — ${item.note}` : '';
+    return html`<div title="${item.word || ''}">${item.icon || '❔'} ${item.claim || ''}${note} ${raw(links)}</div>`;
+  }).join('');
+  return raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word" data-factcheck="ok"><span class="u-c-mute">Проверка фактов:</span>${raw(rows)}</div>`);
+}
+
 // Строка журнала Комментатора в окне источника.
 export function commentLogRowMarkup(entry) {
   const e = entry || {};
@@ -519,6 +547,7 @@ export function commentLogRowMarkup(entry) {
       ${line('Причина пропуска', e.skip_reason)}
       ${line('Заготовка', e.placeholder_text)}
       ${line('Текст', e.comment_text)}
+      ${factcheckMarkup(e.factcheck)}
       ${line('Ошибка', e.error, 'u-c-accent-red')}
       <div class="u-d-flex u-items-center u-gap-md u-mt-xs u-fs-caption u-wrap-wrap">
         ${postUrl ? raw(html`<a href="${postUrl}" target="_blank" rel="noopener noreferrer">Открыть пост</a>`) : ''}
