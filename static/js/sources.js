@@ -159,7 +159,7 @@ for (const container of [addCommenterFields, editCommenterFields]) {
 // Числа проверяет сервер; здесь только пустое поле не превращается в NaN.
 function collectCommenterFields(container) {
   if (!container.querySelector('[data-cf]')) {
-    throw new Error('Настройки Комментатора не загрузились — откройте форму заново');
+    throw new Error('Настройки Комментатора не загружены — ничего не сохранено. Дождитесь их или откройте окно заново');
   }
   const field = (name) => container.querySelector(`[data-cf="${name}"]`);
   const number = (name, what = 'Заполните суточный лимит и задержку числами') => {
@@ -536,6 +536,7 @@ function showFieldsOfKind(source) {
   for (const el of sourceModal.querySelectorAll('[data-digest-only]')) el.hidden = commenter;
   for (const el of sourceModal.querySelectorAll('[data-commenter-only]')) el.hidden = !commenter;
   editCommenterFields.innerHTML = '';
+  commenterSnapshot = null;
   commenterJournalList.innerHTML = '';
   if (commenter) {
     commenterJournalStatus.value = '';
@@ -543,16 +544,54 @@ function showFieldsOfKind(source) {
   }
 }
 
+// Настройки Комментатора в том виде, в каком окно их показало (15.24):
+// с ним сверяется закрытие окна. null — поля не загружены, сверять нечего.
+let commenterSnapshot = null;
+
+function commenterFormState() {
+  return JSON.stringify(collectCommenterFields(editCommenterFields));
+}
+
 async function prepareCommenterWindow(publicId) {
+  // Пока поля грузятся, окно говорит об этом: пустое место выглядело готовым
+  // окном, и «Сохранить» в нём молча пропускало настройки (15.24).
+  editCommenterFields.innerHTML = html`<div class="u-c-mute u-fs-caption u-p-sm-0">Загрузка настроек Комментатора…</div>`;
   try {
     const defaults = await loadCommenterDefaults();
     if (!editing || editing.public_id !== publicId) return;
     editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit');
+    commenterSnapshot = commenterFormState();
     void fillModelList(editCommenterFields);
   } catch (e) {
+    if (!editing || editing.public_id !== publicId) return;
+    editCommenterFields.innerHTML = html`<div class="u-c-accent-red u-fs-caption u-p-sm-0">Настройки Комментатора не загрузились: ${e.message}. Закройте окно и откройте его снова — сохранить их сейчас нельзя.</div>`;
     showToast(e.message, true);
   }
   await loadJournal(publicId);
+}
+
+// Правка настроек есть, а сохранения не было. Ошибка сбора (пустое число) —
+// тоже правка: такое поле человек трогал сам.
+function commenterUnsaved() {
+  if (!editing || !isCommenter(editing) || commenterSnapshot === null) return false;
+  try {
+    return commenterFormState() !== commenterSnapshot;
+  } catch (e) {
+    return true;
+  }
+}
+
+// Записанные настройки — в список, из которого окно рисуется при открытии:
+// следующий шаг сохранения мог отказать, и без этого окно, открытое снова,
+// показало бы старые тумблеры, как будто ничего не записалось.
+function rememberCommenter(publicId, commenter) {
+  if (!commenter) return;
+  const listed = currentSources.find(s => s.public_id === publicId);
+  if (listed) listed.commenter = commenter;
+  if (editing && editing.public_id === publicId) {
+    editing.commenter = commenter;
+    commenterSnapshot = commenterFormState();
+  }
 }
 
 // Журнал Комментатора: последние сто записей, новые сверху, фильтр по статусу.
@@ -581,10 +620,22 @@ commenterJournalStatus.addEventListener('change', () => {
 function closeSourceModal() {
   closeModalAnimated(sourceModal);
   editing = null;
+  commenterSnapshot = null;
 }
 
-document.getElementById('closeSourceModalBtn').addEventListener('click', closeSourceModal);
-document.getElementById('cancelSourceBtn').addEventListener('click', closeSourceModal);
+// «✕» и «Отмена» не выбрасывают правку Комментатора молча (15.24): тумблер
+// выглядит сохранённым сразу — переключатель на карточке так и работает, —
+// и закрытое окно без вопроса теряло включённую проверку фактов.
+function cancelSourceModal() {
+  if (commenterUnsaved()
+    && !confirm('Настройки Комментатора изменены, но не сохранены. Закрыть окно без сохранения?')) {
+    return;
+  }
+  closeSourceModal();
+}
+
+document.getElementById('closeSourceModalBtn').addEventListener('click', cancelSourceModal);
+document.getElementById('cancelSourceBtn').addEventListener('click', cancelSourceModal);
 
 addChannelBtn.addEventListener('click', async () => {
   if (!editing) return;
@@ -756,13 +807,15 @@ async function saveCommenter() {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || fallback);
   };
-  if (editCommenterFields.querySelector('[data-cf]')) {
-    const settings = await apiFetch(`/api/sources/${id}/commenter`, {
-      method: 'PATCH',
-      body: collectCommenterFields(editCommenterFields),
-    });
-    if (!settings.ok) await fail(settings, 'Не удалось сохранить настройки Комментатора');
-  }
+  // Без условия «если поля есть» (15.24): поля не загрузились — это отказ с
+  // объяснением ДО первого запроса, а не «Источник сохранён» без настроек.
+  const settings = await apiFetch(`/api/sources/${id}/commenter`, {
+    method: 'PATCH',
+    body: collectCommenterFields(editCommenterFields),
+  });
+  if (!settings.ok) await fail(settings, 'Не удалось сохранить настройки Комментатора');
+  const card = await settings.json().catch(() => null);
+  rememberCommenter(id, card && card.commenter);
   const patched = await apiFetch(`/api/sources/${id}`, {
     method: 'PATCH',
     body: { title: editSourceTitle.value.trim(), stop_words: editSourceStopWords.value },
