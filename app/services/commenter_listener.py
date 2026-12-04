@@ -20,8 +20,17 @@
 **Обработчик** быстрый: ни Telegram, ни модели он не ждёт. Отсев — до
 очереди (пост канала, не пересланный, с текстом, моложе 15 минут, без
 стоп-слова своего источника). Прошедший пост — задача `comment_post` на
-каждый Комментатор, где канал включён. Отсеянный НЕ пишет `comment_log`:
-строка-ключ «один комментарий на пост» заблокировала бы пост навсегда.
+каждый Комментатор, где канал включён.
+
+**Отсеянный фильтром пост виден владельцу (15.27).** Стоп-слово, пересланный
+пост, пост без текста — строка `comment_log` (`skipped`, `skip_reason`) через
+`claim_post` с ключом поста и событие `COMMENTER_SKIPPED_FILTER` в «Логах».
+Причины постоянные: пересланный пост не перестанет быть пересланным, и ключ,
+закрывающий пост навсегда, здесь — то, что нужно (повтор события не плодит
+строк). Пишется только свежий пост: «старше 15 минут» не пишется — догон
+после перезапуска засорял бы журнал. Строка — на каждый источник, где канал
+включён; выключенный источник отсеянного поста не видит. Ошибка записи
+журнала обработчик не роняет.
 
 Сессия БД у обработчика СВОЯ: он вызывается из цикла обновлений Telethon
 параллельно тику, а `AsyncSession` одновременных операций не выдерживает
@@ -101,7 +110,8 @@ from app.services.jobs import (
     STATUS_RUNNING,
     enqueue_job,
 )
-from app.services.outbound import OUT_STATUSES, account_retry_after
+from app.services.journal import add_log
+from app.services.outbound import OUT_STATUSES, account_retry_after, claim_post
 from app.services.stopwords import parse_stop_words
 from app.services.tg_pool import flood_guarded_call
 
@@ -110,6 +120,14 @@ logger = logging.getLogger(__name__)
 KIND_COMMENT_POST = "comment_post"
 KIND_COMMENT_REPLY = "comment_reply"
 ACTION_COMMENTER = "commenter"
+# Событие «Логов» (сценарий `commenter`): пост отсеян фильтром слушателя
+# (15.27). Остальные `COMMENTER_*` — в commenter_pipeline.
+EVENT_SKIPPED_FILTER = "COMMENTER_SKIPPED_FILTER"
+# Причины `skip_reason`, которые пишутся в журнал (решение владельца, 15.27).
+# Стоп-слово пишется отдельно — оно у каждого источника своё.
+FWD_REASON = "пересланный пост"
+EMPTY_REASON = "пост без текста"
+JOURNALED_REASONS = frozenset({FWD_REASON, EMPTY_REASON})
 
 # Группы обсуждения слушаются, пока в них есть наше сообщение моложе недели.
 # Обсуждение под постом живёт часы, редко дни: через неделю ответ на наш
@@ -179,15 +197,28 @@ def skip_reason(message, *, now: datetime.datetime | None = None) -> str | None:
     if not getattr(message, "post", False):
         return "не пост канала"
     if getattr(message, "fwd_from", None) is not None:
-        return "пересланный пост"
+        return FWD_REASON
     if not post_text(message):
-        return "пост без текста"
+        return EMPTY_REASON
     date = _aware(getattr(message, "date", None))
     if date is None:
         return "у поста нет даты"
     if (now or _utcnow()) - date > FRESH_FOR:
         return "пост старше 15 минут"
     return None
+
+
+def is_fresh(message, *, now: datetime.datetime | None = None) -> bool:
+    date = _aware(getattr(message, "date", None))
+    return date is not None and (now or _utcnow()) - date <= FRESH_FOR
+
+
+def post_link(username: str | None, chat_id: int, post_id: int) -> str:
+    """Ссылка на пост; у приватного канала — через `t.me/c/<id>`."""
+    if username:
+        return f"https://t.me/{username}/{post_id}"
+    bare = utils.resolve_id(chat_id)[0] if chat_id < 0 else chat_id
+    return f"https://t.me/c/{bare}/{post_id}"
 
 
 def stop_word_hit(text: str, words: list[str]) -> str | None:
@@ -591,6 +622,12 @@ class CommenterListener:
             logger.info(
                 "Комментатор: пост %s канала %s пропущен — %s", post_id, chat_id, reason
             )
+            if (
+                reason in JOURNALED_REASONS
+                and isinstance(post_id, int)
+                and is_fresh(message)
+            ):
+                await self._journal_filtered(user_id, chat_id, message, reason)
             return 0
         text = post_text(message)
         # Ссылки поста — кодом и сразу (15.19): скрытый адрес слова-ссылки
@@ -606,6 +643,8 @@ class CommenterListener:
             maker = self._sessionmaker()
             async with maker() as db:
                 for target in await self._targets(db, user_id, chat_id):
+                    if await self._already(db, user_id, target, post_id):
+                        continue
                     hit = stop_word_hit(text, target["stop_words"])
                     if hit is not None:
                         logger.info(
@@ -613,8 +652,14 @@ class CommenterListener:
                             target["monitor_public_id"],
                             post_id,
                         )
-                        continue
-                    if await self._already(db, user_id, target, post_id):
+                        await self._skip(
+                            db,
+                            user_id,
+                            target,
+                            post_id=post_id,
+                            post_date=post_date,
+                            reason=f"стоп-слово: {hit}",
+                        )
                         continue
                     await enqueue_job(
                         db,
@@ -636,6 +681,88 @@ class CommenterListener:
             # enqueue_job коммитит каждую задачу — здесь они уже в базе
             self._on_enqueued()
         return queued
+
+    async def _journal_filtered(
+        self, user_id: int, chat_id: int, message, reason: str
+    ) -> None:
+        """Пост отсеян фильтром до источников — строка на каждый источник."""
+        async with self._lock(user_id):
+            maker = self._sessionmaker()
+            async with maker() as db:
+                try:
+                    targets = await self._targets(db, user_id, chat_id)
+                except Exception as exc:  # noqa: BLE001 — журнал не роняет обработчик
+                    logger.warning(
+                        "пропуск поста тенанта %s не записан: %s",
+                        user_id,
+                        type(exc).__name__,
+                    )
+                    return
+                for target in targets:
+                    await self._skip(
+                        db,
+                        user_id,
+                        target,
+                        post_id=message.id,
+                        post_date=_aware(message.date),
+                        reason=reason,
+                    )
+
+    async def _skip(
+        self,
+        db,
+        user_id: int,
+        target: dict,
+        *,
+        post_id: int,
+        post_date: datetime.datetime | None,
+        reason: str,
+    ) -> None:
+        """Строка `skipped` журнала источника и событие «Логов» (15.27).
+
+        Ключ поста — тот же, что у конвейера: повтор события строк не плодит.
+        Ошибка записи — предупреждение, а не падение: отсев важнее журнала.
+        """
+        username = target["channel_username"]
+        url = post_link(username, target["chat_id"], post_id)
+        try:
+            entry = await claim_post(
+                db,
+                user_id=user_id,
+                monitor_id=target["monitor_id"],
+                chat_id=target["chat_id"],
+                post_id=post_id,
+                status="skipped",
+                skip_reason=reason,
+                channel_id=target["channel_id"],
+                chat_title=target["title"],
+                channel_url=f"https://t.me/{username}" if username else None,
+                post_url=url,
+                post_date=post_date,
+                mode=target["mode"],
+            )
+            if entry is None:
+                return  # пост уже в журнале — повтор события
+            await add_log(
+                db,
+                user_id,
+                EVENT_SKIPPED_FILTER,
+                f"Пропущен: {reason}. Источник «{target['monitor_title']}», "
+                f"канал «{target['title']}». Пост: {url}",
+                status="SKIPPED",
+                chat_id=target["chat_id"],
+                chat_title=target["title"],
+                scenario=ACTION_COMMENTER,
+            )
+        except Exception as exc:  # noqa: BLE001 — журнал не роняет обработчик
+            # откат аннулирует сессию целиком (факт 4) — цели сняты в словари
+            await db.rollback()
+            logger.warning(
+                "пропуск поста %s тенанта %s не записан: %s",
+                post_id,
+                user_id,
+                type(exc).__name__,
+            )
 
     # ------------------------------------------------------------------
     # Ответы на ответы (15.10)
@@ -860,13 +987,17 @@ class CommenterListener:
         }
         if not sources:
             return []
-        paused = {
-            row.monitor_id
+        settings = {
+            row.monitor_id: row
             for row in await db.scalars(
                 repo.query(CommenterSettings).where(
                     CommenterSettings.monitor_id.in_(sources)
                 )
             )
+        }
+        paused = {
+            monitor_id
+            for monitor_id, row in settings.items()
             if (until := _aware(row.paused_until)) is not None and until > _utcnow()
         }
         channels = await db.scalars(
@@ -882,6 +1013,13 @@ class CommenterListener:
             {
                 "monitor_id": channel.monitor_id,
                 "monitor_public_id": sources[channel.monitor_id].public_id,
+                "monitor_title": sources[channel.monitor_id].title,
+                "mode": (
+                    settings[channel.monitor_id].mode
+                    if channel.monitor_id in settings
+                    else "approve"
+                ),
+                "title": channel.chat_title or channel.chat_target,
                 "stop_words": parse_stop_words(
                     sources[channel.monitor_id].stop_words or ""
                 ),

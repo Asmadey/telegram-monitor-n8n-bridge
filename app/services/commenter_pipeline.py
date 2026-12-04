@@ -50,8 +50,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from telethon import utils
-
 from app.db import TenantRepo
 from app.models import (
     CommenterSettings,
@@ -62,7 +60,11 @@ from app.models import (
 )
 from app.services import factcheck, outbound
 from app.services.alerts import alert_owner
-from app.services.commenter_listener import ACTION_COMMENTER, FRESH_FOR
+from app.services.commenter_listener import (
+    ACTION_COMMENTER,
+    FRESH_FOR,
+    post_link,
+)
 from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
     DEFAULT_REPLY_PROMPT,
@@ -98,6 +100,9 @@ EVENT_SKIPPED_PRECHECK = "COMMENTER_SKIPPED_PRECHECK"  # пропущен про
 EVENT_SKIPPED_AUTHOR = "COMMENTER_SKIPPED_AUTHOR"  # пропущен автором
 # пропущен по прочим причинам: устарел, лимит, запрещённый текст, источник выключен
 EVENT_SKIPPED = "COMMENTER_SKIPPED"
+# Пропущен фильтром слушателя (15.27): стоп-слово, пересланный, без текста.
+# Константа EVENT_SKIPPED_FILTER — в commenter_listener: слушатель конвейер
+# не импортирует (обратный импорт дал бы цикл).
 EVENT_PLACEHOLDER = "COMMENTER_PLACEHOLDER_SENT"  # заготовка опубликована
 EVENT_SENT = "COMMENTER_SENT"  # комментарий опубликован
 EVENT_REPLACED = "COMMENTER_REPLACED"  # заготовка заменена
@@ -605,14 +610,6 @@ def _when(raw: Any) -> datetime.datetime | None:
         return _aware(datetime.datetime.fromisoformat(str(raw)))
     except (TypeError, ValueError):
         return None
-
-
-def post_link(username: str | None, chat_id: int, post_id: int) -> str:
-    """Ссылка на пост; у приватного канала — через `t.me/c/<id>`."""
-    if username:
-        return f"https://t.me/{username}/{post_id}"
-    bare = utils.resolve_id(chat_id)[0] if chat_id < 0 else chat_id
-    return f"https://t.me/c/{bare}/{post_id}"
 
 
 def _labelled(comment: str, evidence: factcheck.Evidence, settings) -> str:
