@@ -39,6 +39,7 @@ from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
     DEFAULT_REPLY_PROMPT,
     DEFAULT_WRITER_PROMPT,
+    STYLE_PRESETS,
 )
 from app.services.content_guard import forbidden_content
 from app.services.decisions import (
@@ -818,6 +819,11 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
             "daily_limit": HINT_DAILY_LIMIT,
             "delay": HINT_DELAY,
             "writer_model": HINT_MODEL,
+        },
+        # Справочники формы (15.25) — в объекте, а не списками в корне (см.
+        # выше про test_30): пресеты стиля заполняют оба промпта.
+        "catalog": {
+            "presets": [dict(preset) for preset in STYLE_PRESETS],
         },
         "availability": await _cabinet_can(repo),
         # форма сверяет с ним провайдера модели источника (15.14)
