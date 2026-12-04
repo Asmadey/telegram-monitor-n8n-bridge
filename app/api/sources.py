@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 
 from app.db import TenantRepo, deleted_count
@@ -33,7 +33,7 @@ from app.models import (
     MonitorChannel,
     SentMessage,
 )
-from app.services import factcheck
+from app.services import factcheck, tavily
 from app.services.channels import CHECK_OK, normalize_channel_target
 from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
@@ -105,6 +105,8 @@ COMMENTER_DEFAULTS: dict[str, Any] = {
     "factcheck_links": False,
     "factcheck_max_claims": factcheck.DEFAULT_CLAIMS,
     "factcheck_prompt": "",
+    # соцсети в поиске (15.26): по умолчанию ни одной — как у колонки 0031
+    "factcheck_social": [],
 }
 
 # Тексты под полями формы (15.11). Живут здесь, а не в скрипте: одна точка
@@ -182,6 +184,21 @@ class CommenterFields(BaseModel):
         default=None, ge=factcheck.MIN_CLAIMS, le=factcheck.MAX_CLAIMS
     )
     factcheck_prompt: str | None = None
+    # Ключи соцсетей, где поиску можно искать (15.26). Незнакомый ключ — 422:
+    # молча отброшенный клиент принял бы за включённую соцсеть.
+    factcheck_social: list[str] | None = Field(
+        default=None, max_length=len(tavily.SOCIAL_NETWORKS) * 2
+    )
+
+    @field_validator("factcheck_social")
+    @classmethod
+    def _known_social(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        unknown = [key for key in value if key not in tavily.SOCIAL_NETWORKS]
+        if unknown:
+            raise ValueError(f"неизвестные соцсети: {', '.join(unknown)}")
+        return tavily.social_keys(value)
 
 
 class ChannelCreate(BaseModel):
@@ -336,8 +353,15 @@ def _commenter_card(settings: CommenterSettings | None) -> dict[str, Any]:
     """Настройки для клиента. Строки нет (источник создан API до 15.11) —
     умолчания: ровно с ними конвейер и работал бы, будь строка создана."""
     if settings is None:
-        return {**COMMENTER_DEFAULTS, "paused_until": None, "pause_reason": None}
+        return {
+            **COMMENTER_DEFAULTS,
+            "factcheck_social": [],
+            "paused_until": None,
+            "pause_reason": None,
+        }
     card = {name: getattr(settings, name) for name in COMMENTER_DEFAULTS}
+    # из базы — только известные ключи и в порядке кнопок (15.26)
+    card["factcheck_social"] = tavily.social_keys(settings.factcheck_social)
     # строка до 15.14 провайдера не знает — тот, что выведет и конвейер
     card["writer_provider"] = model_provider(
         settings.writer_model, settings.writer_provider
@@ -430,6 +454,10 @@ def _apply_commenter(
         values["factcheck_links"] = req.factcheck_links
     if req.factcheck_max_claims is not None:
         values["factcheck_max_claims"] = req.factcheck_max_claims
+    if req.factcheck_social is not None:
+        # Без проверки фактов выбор хранится, но не действует: кнопки в форме
+        # гаснут, а не сбрасываются — включённая снова проверка его вернёт.
+        values["factcheck_social"] = list(req.factcheck_social)
     if req.factcheck_prompt is not None:
         values["factcheck_prompt"] = _own_prompt(
             req.factcheck_prompt, DEFAULT_FACTCHECK_PROMPT, "Промпт проверки фактов"
@@ -475,7 +503,11 @@ def _apply_commenter(
 def _new_settings(repo: TenantRepo) -> CommenterSettings:
     # Умолчания — явно: до flush у объекта SQLAlchemy их ещё нет, а проверка
     # задержки сравнивает с сохранёнными значениями.
-    return CommenterSettings(user_id=repo.user_id, **COMMENTER_DEFAULTS)
+    # Списки — копией: общий объект умолчаний не должен оказаться в строке.
+    values = {
+        k: list(v) if isinstance(v, list) else v for k, v in COMMENTER_DEFAULTS.items()
+    }
+    return CommenterSettings(user_id=repo.user_id, **values)
 
 
 async def _settings_of(repo: TenantRepo, source_id: int) -> CommenterSettings | None:
@@ -799,8 +831,11 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
 async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dict:
     """Умолчания и подсказки формы Комментатора — одна точка правды с
     конвейером, — и что из режимов доступно этому кабинету сейчас."""
+    # Списков в корне нет (test_30, см. ниже): умолчание соцсетей — пусто, и
+    # форма знает это сама; названия соцсетей — в `catalog`.
+    fields = {k: v for k, v in COMMENTER_DEFAULTS.items() if k != "factcheck_social"}
     return {
-        **COMMENTER_DEFAULTS,
+        **fields,
         "writer_prompt": DEFAULT_WRITER_PROMPT,
         "replies_prompt": DEFAULT_REPLY_PROMPT,
         "factcheck_prompt": DEFAULT_FACTCHECK_PROMPT,
@@ -824,6 +859,11 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
         # выше про test_30): пресеты стиля заполняют оба промпта.
         "catalog": {
             "presets": [dict(preset) for preset in STYLE_PRESETS],
+            # кнопки соцсетей в поиске (15.26), в порядке кнопок
+            "social_networks": [
+                {"id": key, "name": network["name"]}
+                for key, network in tavily.SOCIAL_NETWORKS.items()
+            ],
         },
         "availability": await _cabinet_can(repo),
         # форма сверяет с ним провайдера модели источника (15.14)

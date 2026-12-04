@@ -420,6 +420,7 @@ async def gather_evidence(
     provider: str,
     model: str,
     max_claims: int,
+    social: Iterable[object] | None = (),
     transport: httpx.AsyncBaseTransport | None = None,
     claims_timeout: float = CLAIMS_TIMEOUT,
 ) -> Evidence:
@@ -458,6 +459,9 @@ async def gather_evidence(
             topic="news" if claim.kind == "news" else "general",
             time_range="month" if claim.kind == "news" else None,
             max_results=HITS_PER_CLAIM,
+            # соцсети — только разрешённые источником (15.26); ссылки поста
+            # extract читает ниже без этого фильтра
+            social=social,
             transport=transport,
         )
         for claim in claims

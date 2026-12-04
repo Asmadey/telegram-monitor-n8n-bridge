@@ -178,10 +178,28 @@ for (const container of [addCommenterFields, editCommenterFields]) {
   container.addEventListener('change', (event) => {
     if (!event.target.matches('[data-cf="factcheck_enabled"]')) return;
     syncWritesNow(container);
+    // соцсети (15.26) гаснут вместе с проверкой, но выбор не сбрасывается
+    for (const chip of container.querySelectorAll('[data-social]')) chip.disabled = !event.target.checked;
     const links = container.querySelector('[data-cf="factcheck_links"]');
     if (!links) return;
     links.disabled = !event.target.checked;
     if (!event.target.checked) links.checked = false;
+  });
+}
+
+// Кнопка соцсети (15.26): нажата — поиск в ней разрешён. Состояние — в
+// aria-pressed (его читает и экранный диктор), вид — сменой целых классов.
+function pressSocial(chip, on) {
+  chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+  chip.classList.toggle('btn-primary', on);
+  chip.classList.toggle('btn-secondary', !on);
+}
+
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-social]');
+    if (!chip || chip.disabled) return;
+    pressSocial(chip, chip.getAttribute('aria-pressed') !== 'true');
   });
 }
 
@@ -233,6 +251,14 @@ function collectCommenterFields(container) {
     factcheck_max_claims: number('factcheck_max_claims', 'Укажите, сколько утверждений проверять, числом'),
     factcheck_prompt: field('factcheck_prompt').value,
   };
+  // Соцсети (15.26) — только если кнопки нарисованы: без них пустой список
+  // стёр бы сохранённый выбор.
+  const chips = [...container.querySelectorAll('[data-social]')];
+  if (chips.length) {
+    fields.factcheck_social = chips
+      .filter(chip => chip.getAttribute('aria-pressed') === 'true')
+      .map(chip => chip.dataset.social);
+  }
   // Модель уходит только изменённой и вместе с провайдером, чей список
   // показан (15.14). Неизменённая не шлётся: иначе сохранение формы при
   // другом активном провайдере перепривязало бы её к чужому провайдеру.

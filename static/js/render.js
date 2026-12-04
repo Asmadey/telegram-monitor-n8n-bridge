@@ -394,6 +394,25 @@ function styleField(presets, selected) {
   `;
 }
 
+// Соцсети в поиске проверки (15.26): кнопки-переключатели. Нажатая — поиск
+// в этой соцсети разрешён; по умолчанию не нажата ни одна. Активны только
+// при включённой проверке, как тумблер ссылок. Классы — целыми именами
+// (test_138).
+function socialField(networks, chosen, off) {
+  if (!networks.length) return '';
+  const buttons = networks.map((n) => {
+    const on = chosen.includes(n.id);
+    return html`<button type="button" class="btn btn-sm ${on ? 'btn-primary' : 'btn-secondary'}" data-social="${n.id}" aria-pressed="${on ? 'true' : 'false'}" ${off ? 'disabled' : ''}>${n.name}</button>`;
+  }).join('');
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Соцсети в поиске</span>
+      <div class="u-d-flex u-items-center u-gap-xs u-wrap-wrap u-mt-xs" role="group" aria-label="Соцсети в поиске">${raw(buttons)}</div>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">Нажатая кнопка — поиск может брать источники из этой соцсети; по умолчанию соцсети исключены. Ссылки, которые автор сам дал в посте, читаются всегда.</p>
+    </div>
+  `;
+}
+
 function numberOr(value, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
@@ -481,6 +500,7 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
       'Перед комментарием модель выделяет утверждения поста, Tavily ищет по ним источники, и комментарий пишется с учётом найденного. Вердикты видны в боте и журнале.'))}
     ${factcheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0" data-factcheck-hint>${(can.factcheck && can.factcheck.hint) || ''}</p>`)}
     ${raw(switchField('factcheck_links', 'Ссылки на источники в комментарии', factcheckOn && Boolean(s.factcheck_links), !factcheckOn, hints.factcheck_links || ''))}
+    ${raw(socialField((d.catalog && d.catalog.social_networks) || [], s.factcheck_social || [], !factcheckOn))}
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Сколько утверждений проверять</span>
       <input type="number" data-cf="factcheck_max_claims" min="${range[0]}" max="${range[1]}" step="1" value="${numberOr(s.factcheck_max_claims, numberOr(d.factcheck_max_claims, 3))}" class="u-mt-xs">

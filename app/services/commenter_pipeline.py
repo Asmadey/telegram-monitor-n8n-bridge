@@ -973,6 +973,7 @@ class CommenterPipeline:
             provider=writer.provider,
             model=writer.model,
             max_claims=run.settings.factcheck_max_claims,
+            social=run.settings.factcheck_social,
             transport=self.tavily_transport,
         )
         entry.factcheck_json = evidence.to_json()
