@@ -752,6 +752,11 @@ class CommenterSettings(Base):
     factcheck_prompt: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
     )
+    # Соцсети, в которых поиску проверки МОЖНО искать (15.26): ключи
+    # `tavily.SOCIAL_NETWORKS`. Пусто — ни одной, их домены исключены.
+    factcheck_social: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default=sa_text("'[]'")
+    )
     # пауза (лимит Telegram, бан в группе): до какого момента не писать и почему
     paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pause_reason: Mapped[str | None] = mapped_column(String(64))

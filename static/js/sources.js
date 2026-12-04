@@ -12,7 +12,7 @@
 // канала пишет его владелец, а не сервис (0.4).
 
 import { apiFetch, apiGet } from './api.js';
-import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
+import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, presetFor, styleHint, writesNowText, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
 import { withSecret, clearSecret, fillSecretField } from './secrets.js';
 import { setFilterChatOptions } from './messages.js';
 
@@ -90,7 +90,35 @@ sourceKindStep.addEventListener('click', (event) => {
 async function loadCommenterDefaults() {
   const res = await apiGet('/api/commenter/defaults');
   if (!res.ok) throw new Error('Не удалось загрузить настройки Комментатора');
-  return res.json();
+  const data = await res.json();
+  stylePresets = (data.catalog && data.catalog.presets) || [];
+  return data;
+}
+
+// Пресеты стиля (15.25) — из последних загруженных умолчаний.
+let stylePresets = [];
+
+// Список «Стиль комментария» и подпись «Сейчас пишет» — по тому, что сейчас
+// в полях: правка текста превращает пресет в «Свой», тумблер меняет подпись.
+function syncStyle(container) {
+  const select = container.querySelector('[data-style-preset]');
+  const writer = container.querySelector('[data-cf="writer_prompt"]');
+  const factcheck = container.querySelector('[data-cf="factcheck_prompt"]');
+  if (!select || !writer || !factcheck) return;
+  select.value = presetFor(writer.value, factcheck.value, stylePresets);
+  const hint = container.querySelector('[data-style-hint]');
+  if (hint) hint.textContent = styleHint(select.value, stylePresets);
+}
+
+function syncWritesNow(container) {
+  const label = container.querySelector('[data-writes-now]');
+  const toggle = container.querySelector('[data-cf="factcheck_enabled"]');
+  if (label && toggle) label.textContent = writesNowText(toggle.checked);
+}
+
+function syncCommenterForm(container) {
+  syncStyle(container);
+  syncWritesNow(container);
 }
 
 async function prepareCommenterForm() {
@@ -98,6 +126,7 @@ async function prepareCommenterForm() {
   try {
     const defaults = await loadCommenterDefaults();
     addCommenterFields.innerHTML = commenterFieldsMarkup(null, defaults, 'add');
+    syncCommenterForm(addCommenterFields);
     void fillModelList(addCommenterFields);
     document.getElementById('commenterTitle').focus();
   } catch (e) {
@@ -148,10 +177,49 @@ for (const container of [addCommenterFields, editCommenterFields]) {
 for (const container of [addCommenterFields, editCommenterFields]) {
   container.addEventListener('change', (event) => {
     if (!event.target.matches('[data-cf="factcheck_enabled"]')) return;
+    syncWritesNow(container);
+    // соцсети (15.26) гаснут вместе с проверкой, но выбор не сбрасывается
+    for (const chip of container.querySelectorAll('[data-social]')) chip.disabled = !event.target.checked;
     const links = container.querySelector('[data-cf="factcheck_links"]');
     if (!links) return;
     links.disabled = !event.target.checked;
     if (!event.target.checked) links.checked = false;
+  });
+}
+
+// Кнопка соцсети (15.26): нажата — поиск в ней разрешён. Состояние — в
+// aria-pressed (его читает и экранный диктор), вид — сменой целых классов.
+function pressSocial(chip, on) {
+  chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+  chip.classList.toggle('btn-primary', on);
+  chip.classList.toggle('btn-secondary', !on);
+}
+
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-social]');
+    if (!chip || chip.disabled) return;
+    pressSocial(chip, chip.getAttribute('aria-pressed') !== 'true');
+  });
+}
+
+// Пресет стиля (15.25) заполняет оба промпта и ничего не сохраняет: сохраняет
+// кнопка окна, а закрытие без неё спросит — это обычная несохранённая правка.
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('change', (event) => {
+    if (!event.target.matches('[data-style-preset]')) return;
+    const preset = stylePresets.find(p => p.id === event.target.value);
+    if (!preset) return;
+    const writer = container.querySelector('[data-cf="writer_prompt"]');
+    const factcheck = container.querySelector('[data-cf="factcheck_prompt"]');
+    if (writer) writer.value = preset.writer_prompt;
+    if (factcheck) factcheck.value = preset.factcheck_prompt;
+    syncStyle(container);
+  });
+  container.addEventListener('input', (event) => {
+    if (event.target.matches('[data-cf="writer_prompt"]') || event.target.matches('[data-cf="factcheck_prompt"]')) {
+      syncStyle(container);
+    }
   });
 }
 
@@ -183,6 +251,14 @@ function collectCommenterFields(container) {
     factcheck_max_claims: number('factcheck_max_claims', 'Укажите, сколько утверждений проверять, числом'),
     factcheck_prompt: field('factcheck_prompt').value,
   };
+  // Соцсети (15.26) — только если кнопки нарисованы: без них пустой список
+  // стёр бы сохранённый выбор.
+  const chips = [...container.querySelectorAll('[data-social]')];
+  if (chips.length) {
+    fields.factcheck_social = chips
+      .filter(chip => chip.getAttribute('aria-pressed') === 'true')
+      .map(chip => chip.dataset.social);
+  }
   // Модель уходит только изменённой и вместе с провайдером, чей список
   // показан (15.14). Неизменённая не шлётся: иначе сохранение формы при
   // другом активном провайдере перепривязало бы её к чужому провайдеру.
@@ -560,6 +636,7 @@ async function prepareCommenterWindow(publicId) {
     const defaults = await loadCommenterDefaults();
     if (!editing || editing.public_id !== publicId) return;
     editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit');
+    syncCommenterForm(editCommenterFields);
     commenterSnapshot = commenterFormState();
     void fillModelList(editCommenterFields);
   } catch (e) {

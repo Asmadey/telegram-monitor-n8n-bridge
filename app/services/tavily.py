@@ -62,6 +62,43 @@ MAX_EXTRACT_URLS = 5
 MAX_SEARCH_RESULTS = 20  # потолок API
 EXTRACT_CHUNKS = 3
 
+# Соцсети в поиске (15.26, решение владельца 2026-12-04): по умолчанию поиск в
+# них НЕ идёт — их домены уходят в `exclude_domains`. Включённая кнопка формы
+# разрешает соцсеть. Одна точка правды: её читают форма (web, через
+# `/api/commenter/defaults`), проверка API и воркер. Порядок — порядок кнопок.
+# Ссылки, которые автор сам дал в посте, это не трогает: extract читает их
+# как раньше.
+SOCIAL_NETWORKS: dict[str, dict] = {
+    "instagram": {"name": "Instagram", "domains": ("instagram.com",)},
+    "threads": {"name": "Threads", "domains": ("threads.net", "threads.com")},
+    "facebook": {"name": "Facebook", "domains": ("facebook.com", "fb.com")},
+    "linkedin": {"name": "LinkedIn", "domains": ("linkedin.com",)},
+    "x": {"name": "X (Twitter)", "domains": ("x.com", "twitter.com")},
+    "tiktok": {"name": "TikTok", "domains": ("tiktok.com",)},
+    "vk": {"name": "VK", "domains": ("vk.com", "vk.ru")},
+    "youtube": {"name": "YouTube", "domains": ("youtube.com", "youtu.be")},
+}
+# Потолок Tavily на `exclude_domains`; доменов соцсетей заметно меньше.
+MAX_EXCLUDE_DOMAINS = 150
+
+
+def social_keys(keys: Iterable[object] | None) -> list[str]:
+    """Известные ключи соцсетей без повторов, в порядке кнопок."""
+    chosen = {k for k in (keys or ()) if isinstance(k, str)}
+    return [key for key in SOCIAL_NETWORKS if key in chosen]
+
+
+def excluded_social_domains(allowed: Iterable[object] | None) -> list[str]:
+    """Домены всех соцсетей, которые НЕ разрешены: их поиск обходит."""
+    keep = set(social_keys(allowed))
+    return [
+        domain
+        for key, network in SOCIAL_NETWORKS.items()
+        if key not in keep
+        for domain in network["domains"]
+    ][:MAX_EXCLUDE_DOMAINS]
+
+
 TOPICS = ("general", "news", "finance")
 TIME_RANGES = ("day", "week", "month", "year")
 
@@ -206,9 +243,14 @@ async def search(
     topic: str = "general",
     time_range: str | None = None,
     max_results: int = 5,
+    social: Iterable[object] | None = (),
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> SearchResult:
-    """Поиск по одному утверждению. Без ключа или запроса — без сетевого вызова."""
+    """Поиск по одному утверждению. Без ключа или запроса — без сетевого вызова.
+
+    `social` — ключи разрешённых соцсетей (`SOCIAL_NETWORKS`); домены
+    остальных уходят в `exclude_domains`. По умолчанию не разрешена ни одна.
+    """
     if not api_key:
         return SearchResult(reason="no_key")
     query = (query or "").strip()[:MAX_QUERY_CHARS]
@@ -225,6 +267,9 @@ async def search(
     }
     if time_range in TIME_RANGES:
         body["time_range"] = time_range
+    excluded = excluded_social_domains(social)
+    if excluded:
+        body["exclude_domains"] = excluded
     data, reason, status = await _post(
         "search",
         SEARCH_URL,
