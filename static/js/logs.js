@@ -25,6 +25,7 @@ const EVENT_LABELS = {
   COMMENTER_SKIPPED_PRECHECK: 'Пропущен проверкой',
   COMMENTER_SKIPPED_AUTHOR: 'Пропущен автором',
   COMMENTER_SKIPPED: 'Пропущен',
+  COMMENTER_SKIPPED_FILTER: 'Пропущен фильтром',
   COMMENTER_PLACEHOLDER_SENT: 'Заготовка опубликована',
   COMMENTER_SENT: 'Комментарий опубликован',
   COMMENTER_REPLACED: 'Заготовка заменена',

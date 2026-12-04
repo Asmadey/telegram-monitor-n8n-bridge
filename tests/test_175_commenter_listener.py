@@ -9,9 +9,10 @@
 2. **Сверка на каждом тике.** Кто должен слушать и какие каналы — по базе;
    обработчик вешается один раз, снимается, когда Комментатор выключен.
 3. **Обработчик только ставит задачу `comment_post`.** Фильтры — до очереди:
-   пост старше 15 минут, пересланный, без текста, со стоп-словом. Отсеянный
-   пост НЕ пишет `comment_log`: строка-ключ «уже писали» заблокировала бы пост
-   навсегда.
+   пост старше 15 минут, пересланный, без текста, со стоп-словом. Задачи у
+   отсеянного поста нет. Строку `skipped` журнала пишут только пересланный,
+   без текста и со стоп-словом (решение владельца, 15.27 —
+   `test_192_skip_journal.py`); пост старше 15 минут следа не оставляет.
 
 `StringSession` не хранит состояние обновлений, поэтому после перезапуска
 `catch_up` Telethon ничего не вернёт. Догон — лёгкий: при подключении по
@@ -449,13 +450,20 @@ async def test_the_event_chat_id_may_be_marked(db, db_engine, user):
         pytest.param(_msg(text="Реклама: казино без вложений"), id="stop-word"),
     ],
 )
-async def test_filtered_posts_leave_no_trace(db, db_engine, user, message):
+async def test_filtered_posts_are_not_queued(db, db_engine, user, message):
+    # 15.27: требование «отсеянный не пишет comment_log» отменено владельцем —
+    # пересланный, без текста и со стоп-словом пишут строку `skipped`
+    # (test_192). Здесь остаётся то, что не изменилось: в очередь не идут.
     env = await _setup(db, db_engine, user, stop_words="казино\nставки")
     await _fire(env, user, _event(message))
     assert await _jobs(db) == [], "отфильтрованный пост попал в очередь"
-    assert await _log_rows(db) == 0, (
-        "отфильтрованный пост записан в comment_log — ключ заблокирует его навсегда"
-    )
+
+
+async def test_an_old_post_leaves_no_trace(db, db_engine, user):
+    env = await _setup(db, db_engine, user)
+    await _fire(env, user, _event(_msg(minutes=16)))
+    assert await _jobs(db) == []
+    assert await _log_rows(db) == 0, "пост старше 15 минут записан в comment_log"
 
 
 async def test_a_group_message_is_not_a_post(db, db_engine, user):
