@@ -292,6 +292,23 @@ async def claim_post(
         ).first()
         if taken is not None:
             return None
+    elif kind == "chat":
+        # Собеседник (15.34): одно решение на сообщение группы у источника
+        taken = (
+            await db.scalars(
+                TenantRepo(db, user_id)
+                .query(CommentLog)
+                .where(
+                    CommentLog.monitor_id == monitor_id,
+                    CommentLog.chat_id == chat_id,
+                    CommentLog.post_id == post_id,
+                    CommentLog.kind == "chat",
+                )
+                .limit(1)
+            )
+        ).first()
+        if taken is not None:
+            return None
     elif fields.get("reply_to_message_id") is not None:
         taken = (
             await db.scalars(

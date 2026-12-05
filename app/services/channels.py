@@ -218,3 +218,54 @@ def commenter_verdict(
         return problems[0][0], f"{kind} «{name}»: {detail}"
     group = f" «{status.group_title}»" if status.group_title else ""
     return CHECK_OK, f"{kind} «{name}» — комментарии открыты, обсуждение{group}"
+
+
+# --------------------------------------------------------------------------
+# Проверка группы Собеседника (задача 15.36, механика 15.6)
+# --------------------------------------------------------------------------
+
+# Собеседник отвечает участникам ГРУППЫ: канал, бот и личный чат не годятся.
+CHECK_NOT_GROUP = "not_group"
+
+
+@dataclass(frozen=True)
+class GroupStatus:
+    """Факты о группе — как их видит аккаунт, без выводов (выводы —
+    `interlocutor_verdict`)."""
+
+    # аккаунт состоит в группе: без этого сообщения участников не приходят
+    in_group: bool
+    # запрет писать: личный или общий для группы
+    write_banned: bool = False
+
+
+def is_group(entity) -> bool:
+    """Группа или супергруппа — не канал, не бот, не человек."""
+    if getattr(entity, "broadcast", False) or getattr(entity, "bot", False):
+        return False
+    return bool(getattr(entity, "megagroup", False) or getattr(entity, "title", None))
+
+
+def interlocutor_verdict(
+    entity, status: GroupStatus | None, account: str
+) -> tuple[str, str]:
+    """Годится ли адрес Собеседнику и что сделать человеку, если нет.
+
+    `status=None` — по адресу не группа, членство не спрашивалось."""
+    kind = describe_entity(entity)
+    name = entity_name(entity) or "группа"
+    if status is None or not is_group(entity):
+        return (
+            CHECK_NOT_GROUP,
+            f"По адресу {kind} «{name}» — не группа: Собеседник отвечает "
+            "участникам групп",
+        )
+    if not status.in_group:
+        return (
+            CHECK_NOT_IN_GROUP,
+            f"{kind} «{name}»: Вступите в группу с аккаунта {account} — без "
+            "этого сообщения участников не приходят",
+        )
+    if status.write_banned:
+        return CHECK_CANT_WRITE, f"{kind} «{name}»: в группе вам запрещено писать"
+    return CHECK_OK, f"{kind} «{name}» — аккаунт в группе и может писать"
