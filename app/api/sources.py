@@ -1029,7 +1029,12 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
             # Фильтр перед ответом (15.32): конфиг нового Комментатора и
             # шаблоны конструктора — Комментатор (перенос категорий) и
             # Собеседник («Да/Нет» про ИИ, порог 7,5, «Отбирает»).
-            "filter_default": post_filter.config_of(None, "").model_dump(),
+            # «Без фильтра», но с категориями по умолчанию: переключение на
+            # «Модель» сразу показывает готовые «Варианты», как прежде поле
+            # категорий пропуска
+            "filter_default": post_filter.legacy_config(
+                False, DEFAULT_SKIP_CATEGORIES, ""
+            ).model_dump(),
             "filter_templates": {
                 "commenter": post_filter.commenter_template(),
                 "interlocutor": dict(post_filter.INTERLOCUTOR_TEMPLATE),

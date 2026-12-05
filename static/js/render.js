@@ -427,6 +427,298 @@ function socialField(networks, chosen, off) {
   `;
 }
 
+// --------------------------------------------------------------------------
+// «Фильтр перед ответом» (15.33). Состояние блока держит sources.js; здесь —
+// чистые функции: конфиг для формы, подписи и разметка. Классы — целыми
+// именами (test_138), всё пользовательское — через html`` (test_02).
+// Вкладки — provider-tabs/provider-tab, а не tab-btn: те кнопки ловит
+// переключатель разделов в main.js.
+// --------------------------------------------------------------------------
+
+const FILTER_FALLBACK = {
+  mode: 'none', words: '', type: 'choice', question: '', yes: '', no: '',
+  options: [], levels: [], threshold: 7, direction: 'exclude',
+};
+export const FILTER_MAX_ITEMS = 10;
+export const FILTER_TYPES = ['noul', 'choice', 'score'];
+const FILTER_TYPE_NAMES = { noul: 'Да/Нет', choice: 'Варианты', score: 'Шкала' };
+const FILTER_MODES = [
+  { id: 'none', name: 'Без фильтра' },
+  { id: 'words', name: 'Стоп-слова' },
+  { id: 'model', name: 'Модель d1.2-ultra' },
+];
+const FILTER_WORDS_HINT = 'Слово ищется как часть текста без учёта регистра. Пишите основу: «ваканси» поймает «вакансия» и «вакансии». Слишком короткая основа ловит лишнее: «курс» сработает на «дискурс».';
+
+// Конфиг для формы — копией: сохранённый, иначе умолчание с сервера, иначе
+// «Без фильтра» (старый сервер в окно выкладки конфига не отдаёт).
+export function filterConfigOf(settings, defaults) {
+  const saved = settings && settings.filter_config;
+  const fallback = defaults && defaults.catalog && defaults.catalog.filter_default;
+  const base = JSON.parse(JSON.stringify(saved || fallback || FILTER_FALLBACK));
+  const config = { ...FILTER_FALLBACK, ...base };
+  config.options = (config.options || []).map(o => ({
+    label: String(o.label || ''), when: String(o.when || ''), marked: Boolean(o.marked),
+  }));
+  config.levels = (config.levels || []).map(String);
+  config.threshold = Number(config.threshold) || 7;
+  return config;
+}
+
+// 7 → «7», 7.5 → «7,5».
+export function formatThreshold(value) {
+  return String(Number(value)).replace('.', ',');
+}
+
+function percent(p) {
+  return `${Math.round(Number(p) * 100)}%`;
+}
+
+function quoteList(labels) {
+  const quoted = labels.map(l => `«${l}»`);
+  if (quoted.length <= 1) return quoted.join('');
+  return `${quoted.slice(0, -1).join(', ')} или ${quoted[quoted.length - 1]}`;
+}
+
+// Подпись под ползунком: что сделает порог при этом направлении.
+export function thresholdCaption(config) {
+  const c = config || FILTER_FALLBACK;
+  const lead = c.direction === 'include' ? 'Отвечаем' : 'Пропускаем пост';
+  const t = Number(c.threshold);
+  if (c.type === 'score') return `${lead}, если балл ≥ ${formatThreshold(t)} из 10`;
+  if (c.type === 'noul') return `${lead}, если вероятность «да» ≥ ${t * 10}%`;
+  const marked = (c.options || []).filter(o => o.marked && o.label).map(o => o.label);
+  if (!marked.length) {
+    return `Отметьте хотя бы один вариант «${c.direction === 'include' ? 'Отвечать' : 'Пропускать'}»`;
+  }
+  return `${lead}, если ${quoteList(marked)} ≥ ${t * 10}%`;
+}
+
+function filterHint(text) {
+  return text ? html`<p class="u-fs-caption u-c-body-mid u-mt-xs">${text}</p>` : '';
+}
+
+function filterTabs(items, current, attr, label, scope, controls) {
+  const buttons = items.map(([id, name]) => {
+    const on = id === current;
+    return html`<button type="button" role="tab" class="provider-tab" id="ff-${scope}-${attr}-${id}" data-filter-${raw(attr)}="${id}" aria-selected="${on ? 'true' : 'false'}" aria-controls="${controls}" tabindex="${on ? '0' : '-1'}">${name}</button>`;
+  }).join('');
+  return html`<div class="provider-tabs" role="tablist" aria-label="${label}">${raw(buttons)}</div>`;
+}
+
+function optionRow(option, index, config) {
+  const mark = config.direction === 'include' ? 'Отвечать' : 'Пропускать';
+  const n = index + 1;
+  return html`
+    <div class="u-d-flex u-items-center u-gap-sm u-mt-xs u-wrap-wrap" data-filter-row="${index}">
+      <input type="text" class="u-flex-1 u-minw-0" data-filter-option="label" data-index="${index}" value="${option.label}" maxlength="100" placeholder="Вариант" aria-label="Вариант ${n}: как показывать">
+      <span class="u-c-mute" aria-hidden="true">→</span>
+      <input type="text" class="u-flex-1_5 u-minw-0" data-filter-option="when" data-index="${index}" value="${option.when}" maxlength="500" placeholder="Когда выбирать" aria-label="Вариант ${n}: когда выбирать">
+      <label class="u-d-flex u-items-center u-gap-xs u-mb-0 u-ws-nowrap u-fs-caption">
+        <input type="checkbox" data-filter-option="marked" data-index="${index}" ${option.marked ? 'checked' : ''}>
+        ${mark}
+      </label>
+      <button type="button" class="btn btn-secondary btn-icon-sm" data-filter-remove="option" data-index="${index}" title="Убрать вариант" aria-label="Убрать вариант ${n}">✕</button>
+    </div>
+  `;
+}
+
+function levelRow(level, index, count) {
+  const n = index + 1;
+  let where = '';
+  if (index === 0) where = ' (низший)';
+  else if (index === count - 1) where = ' (высший)';
+  return html`
+    <div class="u-d-flex u-items-center u-gap-sm u-mt-xs" data-filter-row="${index}">
+      <span class="u-fs-caption u-c-mute u-fvn-tabular-nums" aria-hidden="true">${n}</span>
+      <input type="text" class="u-flex-1 u-minw-0" data-filter-level data-index="${index}" value="${level}" maxlength="500" placeholder="Уровень" aria-label="Уровень ${n}${where}">
+      <button type="button" class="btn btn-secondary btn-icon-sm" data-filter-remove="level" data-index="${index}" title="Убрать уровень" aria-label="Убрать уровень ${n}">✕</button>
+    </div>
+  `;
+}
+
+function typeFields(config, hints) {
+  if (config.type === 'noul') {
+    return html`
+      <div class="form-row">
+        <div class="form-group">
+          <span class="u-fs-caption u-fw-500 u-c-ink">Да, когда…</span>
+          <input type="text" class="u-mt-xs" data-filter-field="yes" value="${config.yes}" maxlength="500" placeholder="Необязательно" aria-label="Да, когда">
+        </div>
+        <div class="form-group">
+          <span class="u-fs-caption u-fw-500 u-c-ink">Нет, когда…</span>
+          <input type="text" class="u-mt-xs" data-filter-field="no" value="${config.no}" maxlength="500" placeholder="Необязательно" aria-label="Нет, когда">
+        </div>
+      </div>
+      ${raw(filterHint(hints.filter_noul))}
+    `;
+  }
+  if (config.type === 'choice') {
+    const rows = config.options.map((o, i) => optionRow(o, i, config)).join('');
+    const full = config.options.length >= FILTER_MAX_ITEMS;
+    return html`
+      <div class="form-group">
+        <span class="u-fs-caption u-fw-500 u-c-ink">Варианты: как показывать → когда выбирать</span>
+        <div role="group" aria-label="Варианты">${raw(rows)}</div>
+        <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-add="option" ${full ? 'disabled' : ''}>+ Добавить вариант</button>
+        ${raw(filterHint(hints.filter_choice))}
+      </div>
+    `;
+  }
+  const rows = config.levels.map((l, i) => levelRow(l, i, config.levels.length)).join('');
+  const full = config.levels.length >= FILTER_MAX_ITEMS;
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Уровни — от низшего к высшему</span>
+      <div role="group" aria-label="Уровни шкалы">${raw(rows)}</div>
+      <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-add="level" ${full ? 'disabled' : ''}>+ Добавить уровень</button>
+      ${raw(filterHint(hints.filter_score))}
+    </div>
+  `;
+}
+
+// Итог «Проверить на примере»: ответ модели, вероятности, порог и что будет.
+export function filterResultMarkup(result, config) {
+  if (!result) return '';
+  const c = config || FILTER_FALLBACK;
+  if (result.passed === null || result.passed === undefined) {
+    return html`
+      <p class="u-fs-caption u-fw-500 u-c-accent-red u-m-0">Модель не ответила: ${result.reason || 'нет ответа'}</p>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">В Комментаторе этот шаг тогда пропускается: комментарий пишется.</p>
+    `;
+  }
+  let answer;
+  if (result.kind === 'score') {
+    const score = formatThreshold(Math.round(Number(result.score) * 10) / 10);
+    answer = `Балл: ${score} из 10${result.label ? ` («${result.label}»)` : ''}`;
+  } else if (result.kind === 'noul') {
+    answer = `Вероятность «да»: ${percent(result.probability)}`;
+  } else {
+    answer = `Ответ модели: «${result.label}» — ${percent(result.probability)}`;
+  }
+  const probs = Object.entries(result.probabilities || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([label, p]) => html`<li>${label} — ${percent(p)}</li>`).join('');
+  const met = result.threshold_met ? 'пройден' : 'не пройден';
+  const outcome = result.passed ? 'дальше, комментарий пишется' : 'пропуск, комментария не будет';
+  const tone = result.passed ? 'u-c-accent-green-deep' : 'u-c-accent-orange';
+  return html`
+    <p class="u-fs-caption u-fw-500 u-c-ink u-m-0">${answer}</p>
+    ${probs ? raw(html`<ul class="u-fs-caption u-c-body-mid u-mt-xs u-mb-0">${raw(probs)}</ul>`) : ''}
+    <p class="u-fs-caption u-c-body-mid u-mt-xs">Порог ${formatThreshold(c.threshold)} ${met}. ${result.reason || ''}</p>
+    <p class="u-fs-caption u-fw-500 ${tone} u-mt-xs" data-filter-outcome>Итог: ${outcome}</p>
+  `;
+}
+
+function filterJsonMarkup(st) {
+  const text = st.preview || (st.error ? '' : 'Загрузка…');
+  return html`
+    <p class="u-fs-caption u-c-body-mid u-m-0">Только просмотр: так уйдёт запрос к модели. Вместо поста — пример текста.</p>
+    ${st.error ? raw(html`<p class="u-fs-caption u-c-accent-red u-mt-xs" data-filter-error>${st.error}</p>`) : ''}
+    <textarea readonly rows="14" class="${TEXTAREA_CLS} u-ff-monospace u-mt-xs" data-filter-json aria-label="Запрос к модели в JSON">${text}</textarea>
+    <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-copy ${st.preview ? '' : 'disabled'}>Копировать</button>
+  `;
+}
+
+function filterFormMarkup(st, c, d, scope) {
+  const hints = d.hints || {};
+  const can = d.availability || {};
+  const t = Number(c.threshold);
+  const testOk = Boolean(can.precheck && can.precheck.ok);
+  const include = c.direction === 'include';
+  return html`
+    <div class="form-group">
+      <label for="ff-${scope}-question" class="u-fs-caption u-fw-500 u-c-ink">Вопрос модели</label>
+      <textarea id="ff-${scope}-question" rows="2" maxlength="2000" class="${TEXTAREA_CLS} u-mt-xs" data-filter-field="question" placeholder="Например: это реклама товара или услуги?">${c.question}</textarea>
+      ${raw(filterHint(hints.filter_question))}
+    </div>
+    ${raw(typeFields(c, hints))}
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink" id="ff-${scope}-direction">Что делает фильтр</span>
+      <div class="u-d-flex u-items-center u-gap-lg u-mt-xs u-wrap-wrap" role="radiogroup" aria-labelledby="ff-${scope}-direction">
+        <label class="u-d-flex u-items-center u-gap-xs u-mb-0"><input type="radio" name="ff-${scope}-direction" data-filter-direction value="exclude" ${include ? '' : 'checked'}> Отсеивает</label>
+        <label class="u-d-flex u-items-center u-gap-xs u-mb-0"><input type="radio" name="ff-${scope}-direction" data-filter-direction value="include" ${include ? 'checked' : ''}> Отбирает</label>
+      </div>
+      ${raw(filterHint(hints.filter_direction))}
+    </div>
+    <div class="form-group">
+      <label for="ff-${scope}-threshold" class="u-fs-caption u-fw-500 u-c-ink">Порог: <span data-filter-threshold-value>${formatThreshold(t)}</span></label>
+      <input type="range" id="ff-${scope}-threshold" class="u-w-full u-mt-xs" min="1" max="10" step="0.5" value="${t}" data-filter-field="threshold" aria-valuetext="${formatThreshold(t)}">
+      <p class="u-fs-caption u-fw-500 u-c-ink u-mt-xs" data-filter-caption>${thresholdCaption(c)}</p>
+      <p class="u-fs-caption u-c-mute u-mt-xs">Для «Да/Нет» и «Вариантов» порог — вероятность: 7,5 = 75%. Для «Шкалы» — балл, приведённый к 0–10.</p>
+    </div>
+    <div class="form-group">
+      <label for="ff-${scope}-sample" class="u-fs-caption u-fw-500 u-c-ink">Проверить на примере</label>
+      <textarea id="ff-${scope}-sample" rows="3" class="${TEXTAREA_CLS} u-mt-xs" data-filter-sample placeholder="Вставьте текст поста">${st.sample || ''}</textarea>
+      <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-test ${st.testing || !testOk ? 'disabled' : ''}>${st.testing ? 'Проверяем…' : 'Проверить на примере'}</button>
+      ${testOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.precheck && can.precheck.hint) || ''}</p>`)}
+      ${st.error ? raw(html`<p class="u-fs-caption u-c-accent-red u-mt-xs" data-filter-error>${st.error}</p>`) : ''}
+      <div class="u-mt-xs" data-filter-result aria-live="polite">${raw(filterResultMarkup(st.result, c))}</div>
+    </div>
+  `;
+}
+
+function filterModelMarkup(st, c, d, scope) {
+  const panel = `ff-${scope}-panel`;
+  const view = st.view === 'json' ? 'json' : 'form';
+  const types = FILTER_TYPES.map(id => [id, FILTER_TYPE_NAMES[id]]);
+  const views = [['form', 'Форма'], ['json', '{ } JSON']];
+  const typeTabs = filterTabs(types, c.type, 'type', 'Тип вопроса', scope, panel);
+  const viewTabs = filterTabs(views, view, 'view', 'Вид конструктора', scope, panel);
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Тип вопроса</span>
+      <div class="u-d-flex u-items-center u-gap-sm u-mt-xs u-wrap-wrap u-justify-space-between">
+        ${raw(typeTabs)}
+        ${raw(viewTabs)}
+      </div>
+      ${raw(filterHint((d.hints || {}).filter_types))}
+    </div>
+    <div id="${panel}" role="tabpanel" aria-labelledby="ff-${scope}-type-${c.type}">
+      ${raw(view === 'json' ? filterJsonMarkup(st) : filterFormMarkup(st, c, d, scope))}
+    </div>
+  `;
+}
+
+// Блок фильтра целиком. `state` — { config, view, preview, sample, result,
+// testing, error }; sources.js перерисовывает им блок после смены режима,
+// вкладки, направления и строк.
+export function filterBlockMarkup(state, defaults, scope = 'add') {
+  const st = state || {};
+  const d = defaults || {};
+  const c = st.config || filterConfigOf(null, d);
+  const hints = d.hints || {};
+  const can = d.availability || {};
+  const modelOk = Boolean(can.precheck && can.precheck.ok);
+  const modes = FILTER_MODES.map((m) => {
+    const off = m.id === 'model' && !modelOk && c.mode !== 'model';
+    return html`
+      <label class="u-d-flex u-items-center u-gap-xs u-mb-0">
+        <input type="radio" name="ff-${scope}-mode" data-filter-mode value="${m.id}" ${c.mode === m.id ? 'checked' : ''} ${off ? 'disabled' : ''}>
+        ${m.name}
+      </label>`;
+  }).join('');
+  const model = c.mode === 'model';
+  const wordsHint = model
+    ? (hints.filter_words_model || `Необязательно. Бесплатный предфильтр: срабатывает первым, до модели. ${FILTER_WORDS_HINT}`)
+    : (hints.filter_words || FILTER_WORDS_HINT);
+  const words = c.mode === 'none' ? '' : html`
+    <div class="form-group">
+      <label for="ff-${scope}-words" class="u-fs-caption u-fw-500 u-c-ink">${model ? 'Стоп-слова (необязательно)' : 'Стоп-слова'}</label>
+      <input type="text" id="ff-${scope}-words" class="u-mt-xs" data-filter-field="words" value="${c.words}" maxlength="4000" placeholder="ваканси, розыгрыш, казино" spellcheck="false">
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">Через запятую. ${wordsHint}</p>
+    </div>
+  `;
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink" id="ff-${scope}-title">Фильтр перед ответом</span>
+      <div class="u-d-flex u-items-center u-gap-lg u-mt-xs u-wrap-wrap" role="radiogroup" aria-labelledby="ff-${scope}-title">${raw(modes)}</div>
+      ${modelOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.precheck && can.precheck.hint) || ''}</p>`)}
+    </div>
+    ${raw(words)}
+    ${model ? raw(filterModelMarkup(st, c, d, scope)) : ''}
+  `;
+}
+
 function numberOr(value, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
@@ -440,22 +732,17 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
   const hints = d.hints || {};
   const can = d.availability || {};
   const approveOk = Boolean(can.approve && can.approve.ok);
-  const precheckOk = Boolean(can.precheck && can.precheck.ok);
   // Без бота по умолчанию — «Авто»: выбранный недоступный режим не сохранить.
   // Сохранённое «С подтверждением» остаётся выбранным и доступным: молча
   // переключить его на «Авто» значит начать публиковать без спроса.
   const mode = s.mode || (approveOk ? 'approve' : 'auto');
   const approveOff = !approveOk && mode !== 'approve';
-  const precheckOn = Boolean(s.precheck_enabled);
   // Проверка фактов (15.22): без ключа Tavily тумблер не включить — но
   // сохранённую включённой можно выключить. Ссылки — только при проверке.
   const factcheckOk = Boolean(can.factcheck && can.factcheck.ok);
   const factcheckOn = Boolean(s.factcheck_enabled);
   const r = d.factcheck_max_claims_range || {};
   const range = [numberOr(r.min, 1), numberOr(r.max, 5)];
-  const categories = typeof s.skip_categories === 'string'
-    ? s.skip_categories
-    : (d.skip_categories || '');
   const listId = `cf-${scope}-models`;
   // Стиль (15.25): пресет — пара текстов для двух промптов; список показывает
   // тот, с которым совпадают оба поля, иначе «Свой».
@@ -466,7 +753,11 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
   // у другого провайдера работает модель кабинета, и форма об этом говорит.
   const modelFor = s.writer_model ? (s.writer_provider || '') : '';
   const modelMismatch = Boolean(modelFor && d.active_provider && modelFor !== d.active_provider);
+  // Фильтр перед ответом (15.33) — в начале формы. Блок дальше
+  // перерисовывает sources.js; первое состояние — конфиг источника.
+  const filter = filterBlockMarkup({ config: filterConfigOf(s, d) }, d, scope);
   return html`
+    <div data-filter-block>${raw(filter)}</div>
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Режим</span>
       <div class="u-d-flex u-items-center u-gap-lg u-mt-xs u-wrap-wrap">
@@ -482,10 +773,6 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
       <p class="u-fs-caption u-c-body-mid u-mt-xs">Авто — комментарий уходит сам. С подтверждением — бот присылает текст с кнопками, и он уходит только после «Отправить».</p>
       ${approveOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.approve && can.approve.hint) || ''}</p>`)}
     </div>
-    ${raw(switchField('precheck_enabled', 'Предварительная проверка', precheckOn, !precheckOk && !precheckOn,
-      'Перед тем как писать, модель относит пост к одной из категорий ниже. Пост из категории пропуска остаётся без комментария.'))}
-    ${precheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0">${(can.precheck && can.precheck.hint) || ''}</p>`)}
-    ${raw(pencilField('skip_categories', 'Категории пропуска', categories, hints.skip_categories || '', 4))}
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Модель автора</span>${modelFor ? raw(html` <span class="u-fs-caption u-c-body-mid" data-model-provider>· ${PROVIDER_NAMES[modelFor] || modelFor}</span>`) : ''}
       <input type="text" data-cf="writer_model" data-saved="${s.writer_model || ''}" list="${listId}" value="${s.writer_model || ''}" placeholder="Пусто — модель кабинета" spellcheck="false" class="u-mt-xs">

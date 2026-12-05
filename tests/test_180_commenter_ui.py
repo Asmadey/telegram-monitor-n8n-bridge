@@ -596,12 +596,14 @@ def _tag(markup: str, attr: str) -> str:
 
 @pytest.mark.asyncio
 async def test_the_form_has_every_commenter_field(anon_client, db, user):
+    """15.33 (решение владельца 2026-12-05): «Предварительная проверка» и
+    «Категории пропуска» заменены блоком «Фильтр перед ответом» — категории
+    стали «Вариантами» его конструктора (форма блока — test_199)."""
     markup = _fields(None, await _defaults(anon_client, db, user))
     for label in (
         "Авто",
         "С подтверждением",
-        "Предварительная проверка",
-        "Категории пропуска",
+        "Фильтр перед ответом",
         "Модель автора",
         "Промпт автора",
         "Суточный лимит",
@@ -612,10 +614,9 @@ async def test_the_form_has_every_commenter_field(anon_client, db, user):
         "Промпт ответов",
     ):
         assert label in markup, f"в форме Комментатора нет поля «{label}»"
+    assert "data-filter-mode" in markup, "фильтр не адресуем"
     for field in (
         "mode",
-        "precheck_enabled",
-        "skip_categories",
         "writer_model",
         "writer_prompt",
         "daily_limit",
@@ -632,7 +633,8 @@ async def test_the_form_has_every_commenter_field(anon_client, db, user):
 async def test_the_pencil_fields_show_defaults_read_only(anon_client, db, user):
     defaults = await _defaults(anon_client, db, user)
     markup = _fields(None, defaults)
-    for field in ("skip_categories", "writer_prompt", "replies_prompt"):
+    # 15.33: категории пропуска — уже не поле с ✏️, а «Варианты» фильтра
+    for field in ("writer_prompt", "replies_prompt"):
         tag = _tag(markup, f'data-cf="{field}"')
         assert "readonly" in tag, f"{field}: поле с ✏️ редактируемо сразу"
         assert f'data-unlock="{field}"' in markup, f"{field}: нет карандаша"
@@ -640,8 +642,7 @@ async def test_the_pencil_fields_show_defaults_read_only(anon_client, db, user):
     # умолчание показано текстом поля, а не плейсхолдером
     first_line = defaults["writer_prompt"].split("\n")[0][:40]
     assert first_line in markup
-    assert defaults["skip_categories"].split("\n")[0] in markup
-    for hint in ("skip_categories", "writer_prompt", "replies_prompt"):
+    for hint in ("writer_prompt", "replies_prompt"):
         assert defaults["hints"][hint][:40] in markup, f"нет мини-инструкции {hint}"
 
 
@@ -652,7 +653,14 @@ async def test_the_pencil_fields_show_the_saved_text(anon_client, db, user):
         "mode": "auto",
         "writer_prompt": "Мой промпт автора",
         "replies_prompt": "",
-        "skip_categories": "Только реклама",
+        # 15.33: сохранённые категории видны «Вариантами» фильтра
+        "filter_config": {
+            **defaults["catalog"]["filter_templates"]["commenter"],
+            "options": [
+                {"label": "Только реклама", "when": "", "marked": True},
+                {"label": "Обычный пост", "when": "", "marked": False},
+            ],
+        },
         "daily_limit": 20,
         "delay_min_seconds": 2,
         "delay_max_seconds": 8,
@@ -673,7 +681,8 @@ async def test_approve_is_unavailable_without_a_bot(anon_client, db, user):
     assert "disabled" in approve, "«С подтверждением» доступен без бота"
     assert "checked" in auto, "без бота выбран недоступный режим"
     assert "Подключите бота на странице «Интеграция»" in markup
-    precheck = _tag(markup, 'data-cf="precheck_enabled"')
+    # 15.33: проверка поста — режим «Модель d1.2-ultra» фильтра
+    precheck = _tag(markup, 'data-filter-mode value="model"')
     assert "disabled" in precheck, "проверка доступна без ключа OpenRouter"
 
 
@@ -693,7 +702,7 @@ async def test_approve_is_the_default_with_a_bot(anon_client, db, user):
     approve = _tag(markup, 'value="approve"')
     assert "disabled" not in approve and "checked" in approve
     assert "Подключите бота" not in markup
-    assert "disabled" not in _tag(markup, 'data-cf="precheck_enabled"')
+    assert "disabled" not in _tag(markup, 'data-filter-mode value="model"')
 
 
 @pytest.mark.asyncio
@@ -904,10 +913,13 @@ def test_the_digest_form_is_unchanged():
 
 
 def test_the_commenter_form_has_a_title_and_stop_words():
+    """15.33 (решение владельца 2026-12-05): стоп-слова Комментатора — в
+    блоке «Фильтр перед ответом» (`data-filter-field="words"`, test_199);
+    отдельное поле формы убрано, чтобы списков не было два."""
     form = INDEX[INDEX.index('id="addCommenterForm"') :]
     form = form[: form.index("</form>")]
     assert 'id="commenterTitle"' in form
-    assert 'id="commenterStopWords"' in form
+    assert 'id="commenterStopWords"' not in form
     assert 'id="addCommenterFields"' in form
     assert "sourceInterval" not in form, "у Комментатора интервал опроса"
 

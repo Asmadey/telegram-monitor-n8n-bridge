@@ -239,7 +239,10 @@ async def test_defaults_carry_filter_templates(anon_client, db, user):
     assert talk["type"] == "noul" and talk["threshold"] == 7.5
     assert talk["direction"] == "include"
     assert talk["question"].startswith("Это вопрос или просьба о помощи")
-    assert data["catalog"]["filter_default"]["mode"] == "none"
+    default = data["catalog"]["filter_default"]
+    assert default["mode"] == "none"
+    # переключение на «Модель» сразу показывает категории по умолчанию
+    assert default["options"] == commenter["options"]
 
 
 # --------------------------------------------------------------------------
