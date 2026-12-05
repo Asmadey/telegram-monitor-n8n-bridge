@@ -56,3 +56,6 @@ private-backups/
 
 # Персональные настройки Claude Code этой машины (имя файла говорит: local).
 .claude/settings.local.json
+
+# кеш trail: служебный, хеши веток gitleaks принимает за ключи
+.trail/cache/
