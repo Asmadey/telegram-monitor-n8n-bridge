@@ -245,7 +245,7 @@ async def _setup(db, db_engine, user, *, replies=True, mode="auto", **over):
         sessionmaker=async_sessionmaker(db_engine, expire_on_commit=False),
         telegram=ReplyGateway(client),
     )
-    worker.commenter.classify = Classifier(None)
+    worker.commenter.decisions = Classifier(None)
     worker.commenter.alert = Recorder()
     replies_pipeline = getattr(worker, "replies", None)
     assert replies_pipeline is not None, "у воркера нет конвейера ответов (15.10)"

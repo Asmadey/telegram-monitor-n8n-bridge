@@ -691,8 +691,9 @@ class CommenterSettings(Base):
     и полтора десятка пустых колонок у каждой сводки — та же путаница
     конвейеров, от которой уберегает `action_kind`.
 
-    Стоп-слов здесь нет намеренно: они берутся из `monitors.stop_words`, иначе
-    у одного источника два списка и неясно, какой действует.
+    Отдельной колонки стоп-слов нет: до 15.31 они брались из
+    `monitors.stop_words`, с 15.31 живут в `filter_config.words` (и
+    зеркалятся в `monitors.stop_words` при сохранении) — список один.
     """
 
     __tablename__ = "commenter_settings"
@@ -720,6 +721,11 @@ class CommenterSettings(Base):
         default=DEFAULT_SKIP_CATEGORIES,
         server_default=DEFAULT_SKIP_CATEGORIES,
     )
+    # «Фильтр перед ответом» (15.31): конфиг `post_filter.FilterConfig`.
+    # NULL — строка старого кода (окно выкладки): действует перенос из
+    # precheck_enabled/skip_categories и `monitors.stop_words`. Старые поля
+    # остаются до отдельного релиза (expand/contract).
+    filter_config: Mapped[dict | None] = mapped_column(JSON)
     # NULL — модель кабинета активного провайдера
     writer_model: Mapped[str | None] = mapped_column(String(255))
     # Провайдер (LLM_PROVIDERS), для которого выбрана writer_model (15.14). Не

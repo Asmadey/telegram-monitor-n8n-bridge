@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import delete, func, select
 
 from app.db import TenantRepo, deleted_count
@@ -33,7 +33,8 @@ from app.models import (
     MonitorChannel,
     SentMessage,
 )
-from app.services import factcheck, tavily
+from app.security.ratelimit import allow
+from app.services import decisions, factcheck, post_filter, tavily
 from app.services.channels import CHECK_OK, normalize_channel_target
 from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
@@ -147,6 +148,43 @@ HINT_FACTCHECK_LINKS_OFF = (
     "Ссылки на источники ставятся только при включённой проверке фактов"
 )
 HINT_DAILY_LIMIT = "больше 20–30 в сутки повышает риск ограничений от Telegram"
+# «Фильтр перед ответом» (15.31–15.33): подсказки под полями конструктора.
+HINT_FILTER_WORDS = (
+    "Слово ищется как часть текста без учёта регистра. Пишите основу: "
+    "«ваканси» поймает «вакансия» и «вакансии». Слишком короткая основа ловит "
+    "лишнее: «курс» сработает на «дискурс»."
+)
+HINT_FILTER_WORDS_MODEL = (
+    "Необязательно. Бесплатный предфильтр: срабатывает первым, до модели. "
+    + HINT_FILTER_WORDS
+)
+HINT_FILTER_QUESTION = (
+    "Один вопрос о посте, на который модель отвечает. Спрашивайте о самом "
+    "посте, коротко и без двусмысленности: «Это реклама товара или услуги?»."
+)
+HINT_FILTER_TYPES = (
+    "«Да/Нет» — когда признак один: реклама или нет. «Варианты» — когда "
+    "пост относится к одной из нескольких групп, и часть из них лишняя. "
+    "«Шкала» — когда важна степень: насколько пост по теме."
+)
+HINT_FILTER_NOUL = (
+    "Необязательно. Опишите признаки, а не вывод: «продают товар, есть цена "
+    "или ссылка на покупку» понятнее модели, чем «это реклама»."
+)
+HINT_FILTER_CHOICE = (
+    "Название — как вариант будет виден в журнале. «Когда выбирать» — "
+    "признаки поста. Добавьте вариант для обычных постов, чтобы модели было "
+    "куда отнести нормальный пост. От 2 до 10 вариантов."
+)
+HINT_FILTER_SCORE = (
+    "Уровни — от низшего к высшему, от 2 до 10. Порог сравнивается с баллом, "
+    "приведённым к 0–10: верхний уровень — 10, нижний — 0."
+)
+HINT_FILTER_DIRECTION = (
+    "Отсеивает — пост пропускается, только если модель уверенно нашла "
+    "лишнее; при сомнении комментарий пишется. Отбирает — ответ только при "
+    "уверенном «подходит»; при сомнении — пропуск."
+)
 HINT_DELAY = (
     "Пауза перед публикацией — случайная, в этих пределах. Действует и на "
     "заготовку, и на комментарий; 0 — без паузы."
@@ -166,6 +204,12 @@ class CommenterFields(BaseModel):
     """Настройки Комментатора; None — «поле не прислали, не трогать»."""
 
     mode: Literal["approve", "auto"] | None = None
+    # «Фильтр перед ответом» (15.31/15.32): `post_filter.FilterConfig`.
+    # Разбирается обработчиком, а не здесь: отказ нужен словами (строкой
+    # `detail`), а не списком ошибок pydantic.
+    filter_config: dict[str, Any] | None = None
+    # Прежние поля проверки (15.3): их шлёт фронтенд до 15.33 в окно
+    # выкладки. Присланные без `filter_config` возвращают фильтр к переносу.
     precheck_enabled: bool | None = None
     skip_categories: str | None = None
     # пусто — модель кабинета
@@ -317,6 +361,25 @@ def _check_stop_words(text: str | None) -> str:
     return value
 
 
+def _filter_config(raw: dict[str, Any]) -> post_filter.FilterConfig:
+    """Конфиг фильтра из запроса; неверный — 422 с причиной словами."""
+    try:
+        return post_filter.FilterConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Фильтр перед ответом: {post_filter.config_error(exc)}",
+        ) from None
+
+
+def _mirrored_words(config: post_filter.FilterConfig) -> str:
+    """Стоп-слова источника по фильтру: их читают карточка («стоп-слова
+    заданы») и старый код в окно выкладки. У «Без фильтра» — пусто."""
+    if config.mode == "none":
+        return ""
+    return "\n".join(post_filter.split_words(config.words))
+
+
 # --------------------------------------------------------------------------
 # Настройки Комментатора (15.11)
 # --------------------------------------------------------------------------
@@ -350,17 +413,25 @@ async def _active_provider(repo: TenantRepo) -> str:
     return active_provider(row) if row is not None else "openrouter"
 
 
-def _commenter_card(settings: CommenterSettings | None) -> dict[str, Any]:
+def _commenter_card(
+    settings: CommenterSettings | None, stop_words: str = ""
+) -> dict[str, Any]:
     """Настройки для клиента. Строки нет (источник создан API до 15.11) —
-    умолчания: ровно с ними конвейер и работал бы, будь строка создана."""
+    умолчания: ровно с ними конвейер и работал бы, будь строка создана.
+
+    `filter_config` — всегда действующий конфиг (15.32): у строки без него —
+    перенос из прежних полей, тот же, что читают конвейер и слушатель."""
+    config = post_filter.config_of(settings, stop_words).model_dump()
     if settings is None:
         return {
             **COMMENTER_DEFAULTS,
             "factcheck_social": [],
+            "filter_config": config,
             "paused_until": None,
             "pause_reason": None,
         }
     card = {name: getattr(settings, name) for name in COMMENTER_DEFAULTS}
+    card["filter_config"] = config
     # из базы — только известные ключи и в порядке кнопок (15.26)
     card["factcheck_social"] = tavily.social_keys(settings.factcheck_social)
     # строка до 15.14 провайдера не знает — тот, что выведет и конвейер
@@ -433,6 +504,15 @@ def _apply_commenter(
     if req.precheck_enabled and (creating or not settings.precheck_enabled):
         if not can["precheck"]["ok"]:
             raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
+    # Фильтр (15.32): «Модель» сверяется с ключом OpenRouter, только когда её
+    # ВКЛЮЧАЮТ — как прежняя проверка поста.
+    config = (
+        _filter_config(req.filter_config) if req.filter_config is not None else None
+    )
+    if config is not None and config.mode == "model":
+        was = None if creating else post_filter.config_of(settings, "").mode
+        if was != "model" and not can["precheck"]["ok"]:
+            raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
     # Проверка фактов (15.22) — тем же правилом: ключ Tavily сверяется, когда
     # её ВКЛЮЧАЮТ. Ссылки — только при проверке: без пакета им неоткуда взять
     # адрес. Проверку выключили, о ссылках не сказали — гаснут и они.
@@ -469,6 +549,13 @@ def _apply_commenter(
         values["precheck_enabled"] = req.precheck_enabled
     if req.skip_categories is not None:
         values["skip_categories"] = _check_categories(req.skip_categories)
+    if config is not None:
+        values["filter_config"] = config.model_dump()
+        # старое поле правдиво для выгрузки и старого кода в окно выкладки
+        values["precheck_enabled"] = config.mode == "model"
+    elif req.precheck_enabled is not None or req.skip_categories is not None:
+        # старый клиент правит старые поля — действует перенос из них
+        values["filter_config"] = None
     if req.writer_model is not None:
         # модель хранится вместе с провайдером, для которого выбрана (15.14):
         # переключение провайдера иначе делало её чужой — 404 у автора
@@ -570,7 +657,9 @@ def _source_card(
         # Настройки — только у Комментатора: у Сводки их нет, и пустой объект
         # выглядел бы настройками, которые где-то действуют (15.11).
         "commenter": (
-            _commenter_card(settings) if source.action_kind == KIND_COMMENTER else None
+            _commenter_card(settings, source.stop_words)
+            if source.action_kind == KIND_COMMENTER
+            else None
         ),
         "channels": [
             _channel_card(c, counts.get(c.chat_id or 0, 0))
@@ -682,6 +771,10 @@ async def _create_source(
         stop_words=_check_stop_words(req.stop_words),
         is_active=req.is_active,
     )
+    if settings is not None and settings.filter_config is not None:
+        source.stop_words = _mirrored_words(
+            post_filter.FilterConfig.model_validate(settings.filter_config)
+        )
     repo.db.add(source)
     if settings is not None or initial_channel is not None:
         await repo.db.flush()
@@ -737,10 +830,24 @@ async def update_source(
         source.html_markup = req.html_markup
     if req.stop_words is not None:
         source.stop_words = _check_stop_words(req.stop_words)
+        if source.action_kind == KIND_COMMENTER:
+            await _words_into_filter(repo, source, req.stop_words)
     if req.is_active is not None:
         source.is_active = req.is_active
     await repo.db.commit()
     return await _full_card(repo, source)
+
+
+async def _words_into_filter(repo: TenantRepo, source: Monitor, text: str) -> None:
+    """Стоп-слова Комментатора, присланные общим полем источника (n8n,
+    старый фронтенд), — в сохранённый фильтр: иначе слушатель их не увидит.
+    Строка без конфига читает `monitors.stop_words` сама (перенос)."""
+    settings = await _settings_of(repo, source.id)
+    if settings is None or settings.filter_config is None:
+        return
+    current = post_filter.config_of(settings, source.stop_words).model_dump()
+    words = ", ".join(post_filter.split_words(text))
+    settings.filter_config = _filter_config({**current, "words": words}).model_dump()
 
 
 async def _full_card(repo: TenantRepo, source: Monitor) -> dict[str, Any]:
@@ -774,6 +881,10 @@ async def update_commenter(
         creating=False,
         active=await _active_provider(repo),
     )
+    if req.filter_config is not None and settings.filter_config is not None:
+        source.stop_words = _mirrored_words(
+            post_filter.FilterConfig.model_validate(settings.filter_config)
+        )
     if creating:
         repo.db.add(settings)
     await repo.db.commit()
@@ -897,6 +1008,14 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
             "daily_limit": HINT_DAILY_LIMIT,
             "delay": HINT_DELAY,
             "writer_model": HINT_MODEL,
+            "filter_words": HINT_FILTER_WORDS,
+            "filter_words_model": HINT_FILTER_WORDS_MODEL,
+            "filter_question": HINT_FILTER_QUESTION,
+            "filter_types": HINT_FILTER_TYPES,
+            "filter_noul": HINT_FILTER_NOUL,
+            "filter_choice": HINT_FILTER_CHOICE,
+            "filter_score": HINT_FILTER_SCORE,
+            "filter_direction": HINT_FILTER_DIRECTION,
         },
         # Справочники формы (15.25) — в объекте, а не списками в корне (см.
         # выше про test_30): пресеты стиля заполняют оба промпта.
@@ -907,11 +1026,104 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
                 {"id": key, "name": network["name"]}
                 for key, network in tavily.SOCIAL_NETWORKS.items()
             ],
+            # Фильтр перед ответом (15.32): конфиг нового Комментатора и
+            # шаблоны конструктора — Комментатор (перенос категорий) и
+            # Собеседник («Да/Нет» про ИИ, порог 7,5, «Отбирает»).
+            # «Без фильтра», но с категориями по умолчанию: переключение на
+            # «Модель» сразу показывает готовые «Варианты», как прежде поле
+            # категорий пропуска
+            "filter_default": post_filter.legacy_config(
+                False, DEFAULT_SKIP_CATEGORIES, ""
+            ).model_dump(),
+            "filter_templates": {
+                "commenter": post_filter.commenter_template(),
+                "interlocutor": dict(post_filter.INTERLOCUTOR_TEMPLATE),
+            },
+            "filter_limits": {
+                "threshold_min": post_filter.THRESHOLD_MIN,
+                "threshold_max": post_filter.THRESHOLD_MAX,
+                "threshold_step": 0.5,
+                "min_items": post_filter.MIN_ITEMS,
+                "max_items": post_filter.MAX_ITEMS,
+                "sample_text": FILTER_SAMPLE_TEXT,
+            },
         },
         "availability": await _cabinet_can(repo),
         # форма сверяет с ним провайдера модели источника (15.14)
         "active_provider": await _active_provider(repo),
     }
+
+
+# --------------------------------------------------------------------------
+# Фильтр перед ответом: предпросмотр запроса и «Проверить на примере» (15.32)
+# --------------------------------------------------------------------------
+
+# Пример поста для вида «{ } JSON», пока поле примера пусто.
+FILTER_SAMPLE_TEXT = (
+    "Пример текста поста: «Запускаем курс по нейросетям — скидка 50% "
+    "до пятницы, ссылка в профиле»."
+)
+# «Проверить на примере» тратит деньги кабинета (копейки за вызов) и время
+# OpenRouter: 10 в минуту хватает подобрать порог, но не перебор в цикле.
+FILTER_TEST_LIMIT = 10
+FILTER_TEST_WINDOW = 60.0
+MAX_FILTER_TEXT = decisions.MAX_POST_CHARS
+
+
+class FilterProbe(BaseModel):
+    filter_config: dict[str, Any]
+    # пример текста; у Собеседника позже добавится контекст беседы
+    text: str | None = Field(default=None, max_length=MAX_FILTER_TEXT)
+
+
+def _model_config(raw: dict[str, Any]) -> post_filter.FilterConfig:
+    """Конструктор проверяется как «Модель»: и предпросмотр, и пример — о нём,
+    даже если режим в форме ещё не переключён."""
+    return _filter_config({**raw, "mode": "model"})
+
+
+async def get_decisions_ask() -> post_filter.Ask:
+    """Вызов Decisions. Зависимостью — тест не ходит в сеть."""
+    return decisions.ask
+
+
+@router.post("/api/filter/preview")
+async def filter_preview(req: FilterProbe) -> dict:
+    """Итоговый JSON запроса к Decisions — без вызова и без ключа."""
+    config = _model_config(req.filter_config)
+    text = (req.text or "").strip() or FILTER_SAMPLE_TEXT
+    return {"request": post_filter.build_request(config, text)}
+
+
+@router.post("/api/filter/test")
+async def filter_test(
+    req: FilterProbe,
+    repo: TenantRepo = Depends(get_tenant_repo),
+    ask: post_filter.Ask = Depends(get_decisions_ask),
+) -> dict:
+    """«Проверить на примере»: d1.2-ultra ключом OpenRouter кабинета."""
+    config = _model_config(req.filter_config)
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Вставьте текст примера")
+    row = (await repo.db.scalars(repo.query(Integration))).first()
+    secrets = integration_secrets(row) if row is not None else {}
+    key = (secrets.get("openrouter_api_key") or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
+    if not allow(f"filter-test:{repo.user_id}", FILTER_TEST_LIMIT, FILTER_TEST_WINDOW):
+        raise HTTPException(
+            status_code=429,
+            detail=f"Не чаще {FILTER_TEST_LIMIT} проверок в минуту — подождите немного",
+        )
+    result = await post_filter.decide(
+        config,
+        text,
+        api_key=key,
+        base_url=row.openrouter_base_url if row is not None else None,
+        ask=ask,
+    )
+    return {"result": post_filter.describe_result(result)}
 
 
 @router.delete("/api/sources/{public_id}")

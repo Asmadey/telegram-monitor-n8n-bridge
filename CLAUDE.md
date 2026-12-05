@@ -67,7 +67,7 @@ mypy app/                               # типы
 - `app/` — бэкенд: `config` (единственная точка чтения ENV, `.env` никогда не
   пишется), `db`, `deps`, `models` (**21 таблиц**, `user_id` NOT NULL + FK +
   индекс), `security`, `api` (роутеры), `services`, `worker`. Postgres, схема —
-  только Alembic (32 ревизий, head `0032`; актуальный head —
+  только Alembic (33 ревизий, head `0033`; актуальный head —
   `ls alembic/versions/ | tail -1`).
 - `static/` — SPA без сборки: `index.html` — ~980 строк разметки, логика в
   **13 модулях** `static/js/` (~4500 строк). Инлайновых обработчиков нет: их

@@ -295,15 +295,9 @@
               <button class="btn btn-secondary btn-field u-ws-nowrap" type="button" data-dialog-input="commenterInitialChannel">Из диалогов</button>
             </div>
           </div>
-          <!-- Поля Комментатора строит commenterFieldsMarkup (render.js) -->
+          <!-- Поля Комментатора строит commenterFieldsMarkup (render.js); стоп-слова
+               Комментатора — в его блоке «Фильтр перед ответом» (15.33) -->
           <div id="addCommenterFields"></div>
-          <div class="form-group">
-            <label for="commenterStopWords">Стоп-слова (по одному на строку):</label>
-            <textarea id="commenterStopWords" rows="3" placeholder="вакансия&#10;розыгрыш" class="u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-rs-vertical"></textarea>
-            <p class="u-fs-caption u-c-body-mid u-mt-xs">
-              Пост со стоп-словом остаётся без комментария и до модели не доходит.
-            </p>
-          </div>
           <button type="submit" class="btn btn-primary btn-block">Создать Комментатор</button>
         </form>
       </div>
@@ -742,7 +736,8 @@
         <!-- Настройки Комментатора строит commenterFieldsMarkup (render.js) -->
         <div id="editCommenterFields" data-commenter-only hidden></div>
 
-        <div class="form-group">
+        <!-- У Комментатора стоп-слова — в «Фильтре перед ответом» (15.33) -->
+        <div class="form-group" data-digest-only>
           <label for="editSourceStopWords">Стоп-слова (по одному на строку):</label>
           <textarea id="editSourceStopWords" rows="3" placeholder="разработчик" class="u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-rs-vertical"></textarea>
           <p class="u-fs-caption u-c-body-mid u-mt-xs">

@@ -108,6 +108,8 @@ async def export_account(db, user: User) -> dict:
             "mode": row.mode,
             "precheck_enabled": row.precheck_enabled,
             "skip_categories": row.skip_categories,
+            # фильтр перед ответом (15.31); NULL — перенос из полей выше
+            "filter_config": row.filter_config,
             "writer_model": row.writer_model,
             "writer_provider": row.writer_provider,
             "writer_prompt": row.writer_prompt,

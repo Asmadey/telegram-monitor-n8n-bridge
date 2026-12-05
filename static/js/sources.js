@@ -12,7 +12,7 @@
 // канала пишет его владелец, а не сервис (0.4).
 
 import { apiFetch, apiGet } from './api.js';
-import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, presetFor, styleHint, writesNowText, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
+import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, presetFor, styleHint, writesNowText, filterBlockMarkup, filterConfigOf, formatThreshold, thresholdCaption, FILTER_MAX_ITEMS, FILTER_TYPES, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
 import { withSecret, clearSecret, fillSecretField } from './secrets.js';
 import { setFilterChatOptions } from './messages.js';
 
@@ -127,6 +127,7 @@ async function prepareCommenterForm() {
   try {
     const defaults = await loadCommenterDefaults();
     addCommenterFields.innerHTML = commenterFieldsMarkup(null, defaults, 'add');
+    initFilter(addCommenterFields, null, defaults);
     syncCommenterForm(addCommenterFields);
     void fillModelList(addCommenterFields);
     document.getElementById('commenterTitle').focus();
@@ -239,8 +240,6 @@ function collectCommenterFields(container) {
   const mode = container.querySelector('[data-cf="mode"]:checked');
   const fields = {
     mode: mode ? mode.value : 'auto',
-    precheck_enabled: field('precheck_enabled').checked,
-    skip_categories: field('skip_categories').value,
     writer_prompt: field('writer_prompt').value,
     daily_limit: number('daily_limit'),
     delay_min_seconds: number('delay_min_seconds'),
@@ -252,6 +251,11 @@ function collectCommenterFields(container) {
     factcheck_max_claims: number('factcheck_max_claims', 'Укажите, сколько утверждений проверять, числом'),
     factcheck_prompt: field('factcheck_prompt').value,
   };
+  // Фильтр перед ответом (15.33) — из состояния блока. Прежние
+  // precheck_enabled/skip_categories не шлются: присланные без конфига, они
+  // вернули бы фильтр к переносу из старых полей.
+  const filter = filterStates.get(container);
+  if (filter) fields.filter_config = JSON.parse(JSON.stringify(filter.config));
   // Соцсети (15.26) — только если кнопки нарисованы: без них пустой список
   // стёр бы сохранённый выбор.
   const chips = [...container.querySelectorAll('[data-social]')];
@@ -271,6 +275,244 @@ function collectCommenterFields(container) {
     if (list && list.dataset.provider) fields.writer_provider = list.dataset.provider;
   }
   return fields;
+}
+
+// --------------------------------------------------------------------------
+// «Фильтр перед ответом» (15.33). Состояние — на контейнер формы (создание
+// и окно источника); блок перерисовывается целиком после смены режима,
+// вкладки, направления и строк, а набор текста только пишет в состояние —
+// фокус и курсор не теряются. Сохраняет кнопка окна или создание.
+// --------------------------------------------------------------------------
+
+const filterStates = new Map();
+
+function initFilter(container, settings, defaults) {
+  filterStates.set(container, {
+    config: filterConfigOf(settings, defaults),
+    defaults,
+    view: 'form',
+    preview: '',
+    sample: '',
+    result: null,
+    testing: false,
+    error: '',
+  });
+}
+
+function filterScope(container) {
+  return container === editCommenterFields ? 'edit' : 'add';
+}
+
+function redrawFilter(container, focus) {
+  const block = container.querySelector('[data-filter-block]');
+  const st = filterStates.get(container);
+  if (!block || !st) return;
+  block.innerHTML = filterBlockMarkup(st, st.defaults, filterScope(container));
+  const target = focus ? block.querySelector(focus) : null;
+  if (target) target.focus();
+}
+
+function syncThreshold(container, st) {
+  const block = container.querySelector('[data-filter-block]');
+  if (!block) return;
+  const value = block.querySelector('[data-filter-threshold-value]');
+  if (value) value.textContent = formatThreshold(st.config.threshold);
+  const slider = block.querySelector('[data-filter-field="threshold"]');
+  if (slider) slider.setAttribute('aria-valuetext', formatThreshold(st.config.threshold));
+  const caption = block.querySelector('[data-filter-caption]');
+  if (caption) caption.textContent = thresholdCaption(st.config);
+}
+
+// Пустой список не даёт ни выбрать, ни отметить: две строки — минимум
+// «Вариантов» и «Шкалы». «Модель» у пустого конфига берёт вопрос и варианты
+// из шаблона Комментатора (перенос категорий).
+function ensureRows(st) {
+  const c = st.config;
+  if (c.type === 'choice') {
+    while (c.options.length < 2) c.options.push({ label: '', when: '', marked: false });
+  }
+  if (c.type === 'score') {
+    while (c.levels.length < 2) c.levels.push('');
+  }
+}
+
+function enterModel(st) {
+  const c = st.config;
+  const catalog = (st.defaults && st.defaults.catalog) || {};
+  const template = (catalog.filter_templates || {}).commenter;
+  if (template && c.type === 'choice' && !c.options.some(o => o.label)) {
+    c.options = JSON.parse(JSON.stringify(template.options || []));
+    if (!c.question) c.question = template.question || '';
+  }
+  ensureRows(st);
+}
+
+function chooseFilterTab(container, attr, id) {
+  const st = filterStates.get(container);
+  if (!st) return;
+  if (attr === 'type') {
+    st.config.type = id;
+    st.result = null;
+    ensureRows(st);
+    redrawFilter(container, `[data-filter-type="${id}"]`);
+    return;
+  }
+  st.view = id;
+  st.error = '';
+  redrawFilter(container, `[data-filter-view="${id}"]`);
+  if (id === 'json') void loadFilterPreview(container, st);
+}
+
+async function filterRequest(path, st, text) {
+  const res = await apiFetch(path, {
+    method: 'POST',
+    body: { filter_config: st.config, text },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data.detail === 'string' ? data.detail : 'Запрос не удался');
+  }
+  return data;
+}
+
+async function loadFilterPreview(container, st) {
+  st.preview = '';
+  try {
+    const data = await filterRequest('/api/filter/preview', st, st.sample.trim() || null);
+    st.preview = JSON.stringify(data.request, null, 2);
+  } catch (e) {
+    st.error = e.message;
+  }
+  if (filterStates.get(container) === st && st.view === 'json') {
+    redrawFilter(container, '[data-filter-view="json"]');
+  }
+}
+
+async function copyFilterJson(container) {
+  const st = filterStates.get(container);
+  if (!st || !st.preview) return;
+  try {
+    await navigator.clipboard.writeText(st.preview);
+    showToast('Запрос скопирован');
+  } catch (e) {
+    const area = container.querySelector('[data-filter-block]').querySelector('[data-filter-json]');
+    if (area) area.select();
+    showToast('Не удалось скопировать: текст выделен — скопируйте его сочетанием клавиш', true);
+  }
+}
+
+async function testFilter(container) {
+  const st = filterStates.get(container);
+  if (!st || st.testing) return;
+  const text = st.sample.trim();
+  st.result = null;
+  st.error = text ? '' : 'Вставьте текст примера';
+  if (!text) {
+    redrawFilter(container, '[data-filter-sample]');
+    return;
+  }
+  st.testing = true;
+  redrawFilter(container);
+  try {
+    st.result = (await filterRequest('/api/filter/test', st, text)).result || null;
+  } catch (e) {
+    st.error = e.message;
+  } finally {
+    st.testing = false;
+  }
+  if (filterStates.get(container) === st) redrawFilter(container, '[data-filter-test]');
+}
+
+for (const container of [addCommenterFields, editCommenterFields]) {
+  container.addEventListener('change', (event) => {
+    const st = filterStates.get(container);
+    const el = event.target;
+    if (!st) return;
+    if (el.matches('[data-filter-mode]')) {
+      st.config.mode = el.value;
+      st.result = null;
+      st.error = '';
+      if (el.value === 'model') enterModel(st);
+      redrawFilter(container, `[data-filter-mode][value="${el.value}"]`);
+    } else if (el.matches('[data-filter-direction]')) {
+      st.config.direction = el.value;
+      st.result = null;
+      redrawFilter(container, `[data-filter-direction][value="${el.value}"]`);
+    } else if (el.matches('[data-filter-option="marked"]')) {
+      const option = st.config.options[Number(el.dataset.index)];
+      if (option) option.marked = el.checked;
+      syncThreshold(container, st);
+    }
+  });
+  container.addEventListener('input', (event) => {
+    const st = filterStates.get(container);
+    const el = event.target;
+    if (!st) return;
+    if (el.matches('[data-filter-field]')) {
+      const name = el.dataset.filterField;
+      if (name === 'threshold') {
+        st.config.threshold = Number(el.value);
+        syncThreshold(container, st);
+      } else {
+        st.config[name] = el.value;
+      }
+    } else if (el.matches('[data-filter-option]')) {
+      const option = st.config.options[Number(el.dataset.index)];
+      if (option && el.dataset.filterOption !== 'marked') option[el.dataset.filterOption] = el.value;
+      syncThreshold(container, st);
+    } else if (el.matches('[data-filter-level]')) {
+      st.config.levels[Number(el.dataset.index)] = el.value;
+    } else if (el.matches('[data-filter-sample]')) {
+      st.sample = el.value;
+    }
+  });
+  container.addEventListener('click', (event) => {
+    const st = filterStates.get(container);
+    if (!st) return undefined;
+    const tab = event.target.closest('[data-filter-type]') || event.target.closest('[data-filter-view]');
+    if (tab) {
+      const attr = tab.dataset.filterType ? 'type' : 'view';
+      return chooseFilterTab(container, attr, tab.dataset.filterType || tab.dataset.filterView);
+    }
+    const add = event.target.closest('[data-filter-add]');
+    if (add) {
+      const list = add.dataset.filterAdd === 'level' ? st.config.levels : st.config.options;
+      if (list.length >= FILTER_MAX_ITEMS) return undefined;
+      list.push(add.dataset.filterAdd === 'level' ? '' : { label: '', when: '', marked: false });
+      const field = add.dataset.filterAdd === 'level' ? '[data-filter-level]' : '[data-filter-option="label"]';
+      redrawFilter(container);
+      const rows = container.querySelector('[data-filter-block]').querySelectorAll(field);
+      if (rows.length) rows[rows.length - 1].focus();
+      return undefined;
+    }
+    const remove = event.target.closest('[data-filter-remove]');
+    if (remove) {
+      const list = remove.dataset.filterRemove === 'level' ? st.config.levels : st.config.options;
+      list.splice(Number(remove.dataset.index), 1);
+      redrawFilter(container, `[data-filter-add="${remove.dataset.filterRemove}"]`);
+      return undefined;
+    }
+    if (event.target.closest('[data-filter-copy]')) return copyFilterJson(container);
+    if (event.target.closest('[data-filter-test]')) return testFilter(container);
+    return undefined;
+  });
+  // Вкладки с клавиатуры (WAI-ARIA tabs): стрелки ходят по кругу, Home/End —
+  // к краям; выбранная вкладка получает фокус.
+  container.addEventListener('keydown', (event) => {
+    const tab = event.target.closest('[data-filter-type]') || event.target.closest('[data-filter-view]');
+    if (!tab) return;
+    const attr = tab.dataset.filterType ? 'type' : 'view';
+    const order = attr === 'type' ? FILTER_TYPES : ['form', 'json'];
+    const at = order.indexOf(tab.dataset.filterType || tab.dataset.filterView);
+    let next = null;
+    if (event.key === 'ArrowRight') next = order[(at + 1) % order.length];
+    else if (event.key === 'ArrowLeft') next = order[(at - 1 + order.length) % order.length];
+    else if (event.key === 'Home') next = order[0];
+    else if (event.key === 'End') next = order[order.length - 1];
+    if (next === null) return;
+    event.preventDefault();
+    chooseFilterTab(container, attr, next);
+  });
 }
 
 closeAddSourceBtn.addEventListener('click', closeAddSourceDrawer);
@@ -429,7 +671,6 @@ async function saveNewSource(form, titleInput, body) {
     }
     titleInput.value = '';
     channelInput.value = '';
-    if (form === addCommenterForm) document.getElementById('commenterStopWords').value = '';
     closeAddSourceDrawer();
     showToast(`Источник «${created.title}» создан`);
     await loadSources();
@@ -456,7 +697,6 @@ addCommenterForm.addEventListener('submit', (event) => {
   if (!addCommenterFields.querySelector('[data-cf="mode"]')) return;
   void saveNewSource(addCommenterForm, document.getElementById('commenterTitle'), {
     action_kind: 'commenter',
-    stop_words: document.getElementById('commenterStopWords').value,
     commenter: collectCommenterFields(addCommenterFields),
   });
 });
@@ -613,6 +853,7 @@ function showFieldsOfKind(source) {
   for (const el of sourceModal.querySelectorAll('[data-digest-only]')) el.hidden = commenter;
   for (const el of sourceModal.querySelectorAll('[data-commenter-only]')) el.hidden = !commenter;
   editCommenterFields.innerHTML = '';
+  filterStates.delete(editCommenterFields);
   commenterSnapshot = null;
   commenterJournalList.innerHTML = '';
   if (commenter) {
@@ -637,6 +878,7 @@ async function prepareCommenterWindow(publicId) {
     const defaults = await loadCommenterDefaults();
     if (!editing || editing.public_id !== publicId) return;
     editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit');
+    initFilter(editCommenterFields, editing.commenter, defaults);
     syncCommenterForm(editCommenterFields);
     commenterSnapshot = commenterFormState();
     void fillModelList(editCommenterFields);
@@ -931,7 +1173,8 @@ async function saveCommenter() {
   rememberCommenter(id, card && card.commenter);
   const patched = await apiFetch(`/api/sources/${id}`, {
     method: 'PATCH',
-    body: { title: editSourceTitle.value.trim(), stop_words: editSourceStopWords.value },
+    // стоп-слова Комментатора — в фильтре (15.33), поле окна — у Сводки
+    body: { title: editSourceTitle.value.trim() },
   });
   if (!patched.ok) await fail(patched, 'Не удалось сохранить источник');
   for (const row of editChannelsList.querySelectorAll('[data-channel-row]')) {

@@ -103,6 +103,7 @@ from app.models import (
     MonitorChannel,
     TelegramAccount,
 )
+from app.services import post_filter
 from app.services.factcheck import post_links
 from app.services.jobs import (
     STATUS_FAILED,
@@ -112,7 +113,6 @@ from app.services.jobs import (
 )
 from app.services.journal import add_log
 from app.services.outbound import OUT_STATUSES, account_retry_after, claim_post
-from app.services.stopwords import parse_stop_words
 from app.services.tg_pool import flood_guarded_call
 
 logger = logging.getLogger(__name__)
@@ -222,8 +222,7 @@ def post_link(username: str | None, chat_id: int, post_id: int) -> str:
 
 
 def stop_word_hit(text: str, words: list[str]) -> str | None:
-    lowered = text.lower()
-    return next((word for word in words if word in lowered), None)
+    return post_filter.word_hit(text, words)
 
 
 def replied_to(message) -> int | None:
@@ -1020,9 +1019,14 @@ class CommenterListener:
                     else "approve"
                 ),
                 "title": channel.chat_title or channel.chat_target,
-                "stop_words": parse_stop_words(
-                    sources[channel.monitor_id].stop_words or ""
-                ),
+                # Стоп-слова фильтра перед ответом (15.31): бесплатны и
+                # срабатывают первыми — до очереди и до d1.2-ultra. У «Без
+                # фильтра» их нет; строка без конфига — перенос из
+                # `monitors.stop_words`, как читал слушатель до 15.31.
+                "stop_words": post_filter.config_of(
+                    settings.get(channel.monitor_id),
+                    sources[channel.monitor_id].stop_words,
+                ).words_list(),
                 "channel_id": channel.id,
                 "chat_id": channel.chat_id,
                 "channel_username": channel.chat_username,

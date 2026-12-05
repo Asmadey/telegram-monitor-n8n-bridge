@@ -3,10 +3,12 @@
 Слушатель (15.7) ставит задачу на свежий пост; здесь пост проходит схему
 владельца (`docs/PLAN.md`, раздел 19):
 
-1. **Проверка** d1.2-ultra (15.3) — если включена у источника и есть ключ
-   OpenRouter. Decisions всегда идёт через OpenRouter, даже при активном
-   Ollama. Пропуск — «Пропущен: <категория> (<вероятность>)». Нет ответа —
-   шаг пропускается, пометка в журнал, пост идёт дальше, тревоги нет.
+1. **Фильтр перед ответом**, шаг модели (15.3 → 15.31) — если фильтр
+   источника в режиме «Модель d1.2-ultra» и есть ключ OpenRouter. Decisions
+   всегда идёт через OpenRouter, даже при активном Ollama. Пропуск —
+   «Пропущен: <причина>» (у «Вариантов» — «<вариант> (<вероятность>)», как
+   в 15.3). Нет ответа — шаг пропускается, пометка в журнал, пост идёт
+   дальше, тревоги нет (fail-open Комментатора).
 2. **Способ канала.**
    - **А «Сразу готовый»** (`ready`): автор пишет `{comment, summary}` или
      `{skip, reason}`; дальше режим.
@@ -58,7 +60,8 @@ from app.models import (
     Monitor,
     MonitorChannel,
 )
-from app.services import factcheck, outbound
+from app.services import decisions as decisions_api
+from app.services import factcheck, outbound, post_filter
 from app.services.alerts import alert_owner
 from app.services.commenter_listener import (
     ACTION_COMMENTER,
@@ -71,12 +74,7 @@ from app.services.commenter_prompts import (
     DEFAULT_WRITER_PROMPT,
 )
 from app.services.content_guard import keep_labels
-from app.services.decisions import (
-    DECISIONS_MODEL,
-    Verdict,
-    classify_post,
-    parse_skip_categories,
-)
+from app.services.decisions import DECISIONS_MODEL
 from app.services.drafts import record_draft
 from app.services.findings import _first_json_block
 from app.services.integrations import integration_secrets
@@ -215,6 +213,9 @@ WARN_NOT_JSON = (
 )
 NOTE_PRECHECK_NO_ANSWER = "Проверка не ответила — пост пошёл дальше без неё"
 NOTE_PRECHECK_NO_KEY = "Проверка включена, но ключа OpenRouter нет — пост не проверялся"
+# Сбой фильтра у Комментатора — шаг пропускается, комментарий пишется
+# (решение владельца 15.31). Собеседник передаст False: молчит.
+FILTER_FAIL_OPEN = True
 
 
 def writer_system_prompt(user_prompt: str | None, *, can_skip: bool) -> str:
@@ -621,10 +622,6 @@ def _labelled(comment: str, evidence: factcheck.Evidence, settings) -> str:
     return keep_labels(comment, links)
 
 
-def _probability(p: float) -> str:
-    return f"{p:.2f}".replace(".", ",")
-
-
 async def _first(db, stmt):
     return (await db.scalars(stmt.limit(1))).first()
 
@@ -635,7 +632,7 @@ class CommenterPipeline:
     def __init__(
         self,
         *,
-        classify: Callable[..., Awaitable[Verdict | None]] = classify_post,
+        decisions: post_filter.Ask = decisions_api.ask,
         alert=alert_owner,
         notify: Callable[[Any, CommentLog], Awaitable[None]] = notify_approval,
         notify_failed: Callable[
@@ -644,7 +641,8 @@ class CommenterPipeline:
         author_timeout: float = AUTHOR_TIMEOUT,
         rng=None,
     ):
-        self.classify = classify
+        # вызов Decisions (тело → ответ API): тест подставляет двойника
+        self.decisions = decisions
         self.alert = alert
         self.notify = notify
         self.notify_failed = notify_failed
@@ -878,41 +876,40 @@ class CommenterPipeline:
         return writer, problem
 
     async def _precheck(self, run: _Run) -> bool:
-        """Проверка d1.2-ultra. True — пост пропущен (строка закрыта)."""
+        """Фильтр перед ответом, шаг модели (15.31). True — пост пропущен.
+
+        Стоп-слова отсеял слушатель (они бесплатны и срабатывают первыми);
+        здесь — d1.2-ultra, если фильтр в режиме «Модель».
+        """
         settings, entry = run.settings, run.entry
         assert entry is not None
-        if not settings.precheck_enabled:
+        config = post_filter.config_of(settings, run.source.stop_words)
+        if config.mode != "model":
             return False
         key = (self._secrets(run).get("openrouter_api_key") or "").strip()
         if not key:
             run.notes.append(NOTE_PRECHECK_NO_KEY)
             return False
-        try:
-            verdict = await self.classify(
-                run.text,
-                parse_skip_categories(settings.skip_categories),
-                api_key=key,
-                base_url=run.integration.openrouter_base_url
-                if run.integration
-                else None,
-            )
-        except Exception as exc:  # noqa: BLE001 — проверка необязательна
-            logger.warning("проверка Комментатора упала: %s", _reason(exc))
-            verdict = None
-        if verdict is None:
+        result = await post_filter.decide(
+            config,
+            run.text,
+            api_key=key,
+            base_url=run.integration.openrouter_base_url if run.integration else None,
+            ask=self.decisions,
+        )
+        await self._tokens(run, result.tokens)
+        if result.passed is None:
+            logger.info("фильтр Комментатора: %s", result.reason_text)
             run.notes.append(NOTE_PRECHECK_NO_ANSWER)
-            return False
-        entry.precheck_verdict = (verdict.category or "")[:64] or None
-        entry.precheck_probability = verdict.probability
-        await self._tokens(run, verdict.tokens)
-        if not verdict.skip:
+            return not post_filter.lets_through(result, fail_open=FILTER_FAIL_OPEN)
+        entry.precheck_verdict = result.verdict
+        entry.precheck_probability = result.probability
+        if result.passed:
             return False
         entry.provider = "openrouter"
         entry.model = DECISIONS_MODEL
         await self._skip(
-            run,
-            f"Пропущен: {verdict.category} ({_probability(verdict.probability)})",
-            event=EVENT_SKIPPED_PRECHECK,
+            run, f"Пропущен: {result.reason_text}", event=EVENT_SKIPPED_PRECHECK
         )
         return True
 

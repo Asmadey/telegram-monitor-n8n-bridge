@@ -47,3 +47,6 @@ private-backups/
 .agents/
 .codex/
 .ignore
+
+# кеш trail: служебный, хеши веток gitleaks принимает за ключи
+.trail/cache/
