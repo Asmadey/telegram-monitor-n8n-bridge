@@ -75,7 +75,7 @@ from app.services.channels import (
     entity_name,
 )
 from app.services.cleanup import purge_older_than
-from app.services.commenter_bot import KIND_BOT_ACTION, CommenterBot
+from app.services.commenter_bot import KIND_BOT_ACTION, CommenterBot, expire_stale
 from app.services.commenter_listener import (
     KIND_COMMENT_POST,
     KIND_COMMENT_REPLY,
@@ -438,6 +438,7 @@ class Worker:
                 logger.warning("сверка слушателей упала: %s", redact(_reason(exc)))
             await self.run_jobs(db)
             await self.run_schedule(db)
+            await self.run_expiry(db)
             await self.run_cleanup(db)
 
     # ------------------------------------------------------------------
@@ -2030,6 +2031,18 @@ class Worker:
     # ------------------------------------------------------------------
     # 4. Автоочистка
     # ------------------------------------------------------------------
+
+    async def run_expiry(self, db) -> int:
+        """Черновики Комментатора, не подтверждённые за 24 часа, — «Устарел»
+        (15.29). Сбой прохода не стоит тика: строки дождутся следующего."""
+        try:
+            return await expire_stale(db)
+        except Exception as exc:  # noqa: BLE001 — проход не стоит тика
+            await db.rollback()
+            logger.warning(
+                "проход устаревших черновиков упал: %s", redact(_reason(exc))
+            )
+            return 0
 
     async def run_cleanup(self, db) -> int:
         """Суточная автоочистка по каждому включившему её пользователю."""

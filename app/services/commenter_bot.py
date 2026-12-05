@@ -41,6 +41,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
+
 from app.db import TenantRepo
 from app.models import (
     CommenterSettings,
@@ -87,6 +89,11 @@ FACTCHECK_SHOWN = 1500
 FACTCHECK_CLAIM_SHOWN = 200
 
 EVENT_REJECTED = "COMMENTER_REJECTED"  # владелец нажал «Отклонить»
+EVENT_EXPIRED = "COMMENTER_EXPIRED"  # не подтверждён за 24 часа (15.29)
+EXPIRED_REASON = "не подтверждён за 24 часа"
+# Сколько устаревших строк переводит один тик: зависшие за долгий простой
+# разойдутся за несколько тиков, а не задержат очередь одного.
+MAX_EXPIRE_PER_TICK = 50
 
 ASK_INPUT = (
     "Введите комментарий\n\n"
@@ -429,6 +436,96 @@ async def notify_draft_failed(db, entry: CommentLog, reason: str) -> None:
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# Устаревшие черновики (15.29)
+# --------------------------------------------------------------------------
+
+
+async def expire_entry(db, entry: CommentLog) -> None:
+    """`awaiting` старше срока кнопок → `expired` и событие в журнал.
+
+    Ничего не отправлено; заготовка способа Б, если висит, остаётся под
+    постом — это пометка в строке."""
+    from app.services.commenter_pipeline import SCENARIO
+
+    entry.status = "expired"
+    entry.bot_state = None
+    if _placeholder_hangs(entry):
+        _note(entry, f"{EXPIRED_REASON} — заготовка осталась под постом")
+    else:
+        entry.skip_reason = EXPIRED_REASON
+    await db.commit()
+    parts = [
+        f"Устарел: {EXPIRED_REASON}",
+        f"Канал «{entry.chat_title or entry.chat_id}»",
+    ]
+    if entry.post_url:
+        parts.append(f"Пост: {entry.post_url}")
+    await add_log(
+        db,
+        entry.user_id,
+        EVENT_EXPIRED,
+        ". ".join(parts),
+        status="SKIPPED",
+        chat_id=entry.chat_id,
+        chat_title=entry.chat_title,
+        scenario=SCENARIO,
+    )
+
+
+async def expire_stale(db, *, now: datetime.datetime | None = None) -> int:
+    """Проход тика воркера: `awaiting` старше 24 часов от `created_at` —
+    `expired`, кнопки в боте сняты. Вернуть, сколько строк переведено.
+
+    Отбор — по строкам ВСЕХ тенантов, как у планировщика; дальше каждая
+    строка читается через TenantRepo своего владельца. Снять кнопки —
+    best-effort: сбой Bot API (удалённое сообщение, недоступный Telegram) не
+    роняет тик, статус уже записан."""
+    cutoff = (now or _utcnow()) - BUTTONS_LIVE
+    stale = [
+        (int(entry_id), int(owner))
+        for entry_id, owner in (
+            await db.execute(
+                select(CommentLog.id, CommentLog.user_id)
+                .where(
+                    CommentLog.status == "awaiting",
+                    CommentLog.created_at < cutoff,
+                )
+                .order_by(CommentLog.id)
+                .limit(MAX_EXPIRE_PER_TICK)
+            )
+        ).all()
+    ]
+    done = 0
+    for entry_id, owner in stale:
+        try:
+            entry = (
+                await db.scalars(
+                    TenantRepo(db, owner)
+                    .query(CommentLog)
+                    .where(CommentLog.id == entry_id, CommentLog.status == "awaiting")
+                )
+            ).first()
+            if entry is None:
+                continue  # кнопку нажали между отбором и проходом
+            message_id = entry.bot_message_id
+            await expire_entry(db, entry)
+            done += 1
+        except Exception as exc:  # noqa: BLE001 — одна строка не стоит тика
+            await db.rollback()
+            logger.warning("черновик %s не переведён в expired: %s", entry_id, exc)
+            continue
+        if message_id is None:
+            continue
+        try:
+            chat, _ = await bot_chat(db, owner)
+            if chat is not None:
+                await _strip_buttons(chat, message_id)
+        except Exception as exc:  # noqa: BLE001 — кнопки снимаются best-effort
+            logger.warning("кнопки черновика %s не сняты: %s", entry_id, exc)
+    return done
+
+
 @dataclass(frozen=True)
 class _Rewritten:
     """Правка моделью: текст и чем написан (версия `rewrite`, 15.28)."""
@@ -513,19 +610,8 @@ class CommenterBot:
         )
 
     async def _expire(self, db, chat, entry: CommentLog, *, answered: bool) -> None:
-        from app.services.commenter_pipeline import EVENT_NOT_REPLACED, EVENT_SKIPPED
-
-        reason = "не подтверждён за 24 часа"
-        entry.bot_state = None
-        if _placeholder_hangs(entry):
-            entry.status = "not_replaced"
-            _note(entry, f"{reason} — заготовка осталась")
-            event = EVENT_NOT_REPLACED
-        else:
-            entry.status = "skipped"
-            entry.skip_reason = reason
-            event = EVENT_SKIPPED
-        await db.commit()
+        """Кнопку нажали позже срока, а тик ещё не успел: тот же исход."""
+        await expire_entry(db, entry)
         await _rewrite_message(
             chat,
             entry,
@@ -534,7 +620,6 @@ class CommenterBot:
         )
         if not answered:
             await _say(chat, STALE_NOTE)
-        await self._log(db, entry, event, f"Пропущен: {reason}", "SKIPPED")
 
     async def _reject(self, db, chat, entry: CommentLog) -> None:
         entry.status = "rejected"

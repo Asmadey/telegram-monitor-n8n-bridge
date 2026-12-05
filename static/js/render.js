@@ -304,6 +304,7 @@ const COMMENT_STATUS_LABELS = {
   not_replaced: 'не заменён',
   rejected: 'отклонён',
   error: 'ошибка',
+  expired: 'устарел',
 };
 // Классы — целыми именами (test_138): по склейке свип не видит, кто их носит.
 const COMMENT_STATUS_TONES = {
@@ -314,6 +315,7 @@ const COMMENT_STATUS_TONES = {
   not_replaced: 'u-c-accent-red',
   rejected: 'u-c-mute',
   error: 'u-c-accent-red',
+  expired: 'u-c-mute',
 };
 
 const TEXTAREA_CLS = 'u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-lh-1_5 u-rs-vertical';

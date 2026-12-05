@@ -232,6 +232,7 @@ def test_enumerations_live_as_constants():
             "not_replaced",
             "rejected",
             "error",
+            "expired",
         ),
     }
     for name, values in expected.items():
