@@ -284,7 +284,8 @@ def legacy_config(
     )
 
 
-# Собеседник (следующая задача): «Да/Нет» про ИИ, порог 7,5, «Отбирает».
+# Собеседник (15.34): «Да/Нет» про ИИ, порог 7,5, «Отбирает». Он же —
+# фильтр нового Собеседника и строки без сохранённого конфига.
 INTERLOCUTOR_TEMPLATE: dict[str, Any] = {
     "mode": "model",
     "words": "",
@@ -324,6 +325,25 @@ def config_of(settings: Any, stop_words: str | None) -> FilterConfig:
     return legacy_config(
         bool(settings.precheck_enabled), settings.skip_categories, stop_words
     )
+
+
+def interlocutor_template() -> FilterConfig:
+    return FilterConfig.model_validate(INTERLOCUTOR_TEMPLATE)
+
+
+def config_for(kind: str, settings: Any, stop_words: str | None) -> FilterConfig:
+    """Действующий конфиг источника своего типа: у Собеседника без
+    сохранённого (или нечитаемого) конфига — его шаблон, а не перенос полей
+    Комментатора: фильтр у него обязателен."""
+    if kind != "interlocutor":
+        return config_of(settings, stop_words)
+    raw = getattr(settings, "filter_config", None)
+    if raw is not None:
+        try:
+            return FilterConfig.model_validate(raw)
+        except ValidationError:
+            logger.warning("filter_config Собеседника не читается — шаблон")
+    return interlocutor_template()
 
 
 # --------------------------------------------------------------------------

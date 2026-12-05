@@ -43,6 +43,7 @@ from sqlalchemy.exc import IntegrityError
 from telethon import errors
 
 from app.db import TenantRepo
+from app.models import OUT_STATUSES as OUT_STATUSES
 from app.models import CommenterSettings, CommentLog, TelegramAccount
 from app.services.alerts import alert_owner
 from app.services.content_guard import forbidden_content, keep_labels, render_labels
@@ -61,10 +62,9 @@ FLOOD_WAIT = "flood_wait"
 PEER_FLOOD = "peer_flood"
 TELEGRAM_ERROR = "telegram_error"
 
-# Статусы журнала, при которых сообщение ЛЕЖИТ в группе: отправлено, заменено
-# и «не заменено» (заготовка осталась висеть). Только они входят в суточный
-# лимит: пропуск, отказ человека, ошибка и ожидание сообщений не дали.
-OUT_STATUSES = ("sent", "replaced", "not_replaced")
+# Статусы журнала, при которых сообщение ЛЕЖИТ в группе (`OUT_STATUSES`,
+# живут в моделях с 15.34). Только они входят в суточный лимит: пропуск, отказ
+# человека, ошибка и ожидание сообщений не дали.
 
 QUOTA_WINDOW = datetime.timedelta(hours=24)
 PEER_FLOOD_PAUSE = datetime.timedelta(hours=24)
