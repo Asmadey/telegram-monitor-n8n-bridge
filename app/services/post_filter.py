@@ -49,7 +49,9 @@ from app.services.stopwords import MAX_STOP_WORDS
 
 logger = logging.getLogger(__name__)
 
-FILTER_MODES = ("none", "words", "model")
+# `keywords` — «Ключевые слова» Собеседника (15.35): слова отбирают, а не
+# отсеивают; у Комментатора этого режима нет (проверяет API).
+FILTER_MODES = ("none", "words", "keywords", "model")
 FILTER_TYPES = ("noul", "choice", "score")
 DIRECTIONS = ("exclude", "include")
 
@@ -138,7 +140,7 @@ class FilterConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["none", "words", "model"] = "none"
+    mode: Literal["none", "words", "keywords", "model"] = "none"
     words: str = Field(default="", max_length=MAX_WORDS_CHARS)
     type: Literal["noul", "choice", "score"] = "choice"
     question: str = Field(default="", max_length=MAX_QUESTION_CHARS)
@@ -196,6 +198,8 @@ class FilterConfig(BaseModel):
 
     @model_validator(mode="after")
     def _model_ready(self) -> FilterConfig:
+        if self.mode == "keywords" and not split_words(self.words):
+            raise ValueError("впишите хотя бы одно ключевое слово")
         if self.mode != "model":
             return self
         if not self.question:
@@ -219,8 +223,25 @@ class FilterConfig(BaseModel):
         return self
 
     def words_list(self) -> list[str]:
-        """Действующие стоп-слова: у «Без фильтра» их нет."""
+        """Действующие стоп-слова Комментатора: у «Без фильтра» и у
+        «Ключевых слов» Собеседника их нет."""
         return parse_words(self.words) if self.mode in ("words", "model") else []
+
+    def keywords_list(self) -> list[str]:
+        """Ключевые слова Собеседника (15.35): в «Ключевых словах» — сам
+        фильтр, в «Модели» — необязательный предфильтр."""
+        return parse_words(self.words) if self.mode in ("keywords", "model") else []
+
+
+def keyword_miss(config: FilterConfig, text: str | None) -> str | None:
+    """Почему сообщение не прошло ключевые слова Собеседника — или None.
+
+    Слов нет (у «Модели» они необязательны) — предфильтра нет. Бесплатно и
+    до модели: решение владельца, «срабатывает первым»."""
+    words = config.keywords_list()
+    if not words or word_hit(text, words) is not None:
+        return None
+    return "нет ключевых слов"
 
 
 def config_error(exc: ValidationError) -> str:

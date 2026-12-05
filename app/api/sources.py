@@ -34,7 +34,7 @@ from app.models import (
     SentMessage,
 )
 from app.security.ratelimit import allow
-from app.services import decisions, factcheck, post_filter, tavily
+from app.services import decisions, factcheck, interlocutor, post_filter, tavily
 from app.services.channels import CHECK_OK, normalize_channel_target
 from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
@@ -1196,6 +1196,11 @@ FILTER_SAMPLE_TEXT = (
     "Пример текста поста: «Запускаем курс по нейросетям — скидка 50% "
     "до пятницы, ссылка в профиле»."
 )
+# Пример сообщения участника группы — для Собеседника (15.35).
+INTERLOCUTOR_SAMPLE_TEXT = (
+    "Пример сообщения: «Подскажите, какую нейросеть взять, чтобы разбирать "
+    "входящие письма?»"
+)
 # «Проверить на примере» тратит деньги кабинета (копейки за вызов) и время
 # OpenRouter: 10 в минуту хватает подобрать порог, но не перебор в цикле.
 FILTER_TEST_LIMIT = 10
@@ -1205,8 +1210,19 @@ MAX_FILTER_TEXT = decisions.MAX_POST_CHARS
 
 class FilterProbe(BaseModel):
     filter_config: dict[str, Any]
-    # пример текста; у Собеседника позже добавится контекст беседы
+    # пример текста: пост Комментатора или сообщение участника Собеседника
     text: str | None = Field(default=None, max_length=MAX_FILTER_TEXT)
+    # Собеседник (15.35): контекст беседы — по строке на сообщение, можно пусто
+    context: str | None = Field(default=None, max_length=MAX_FILTER_TEXT)
+    kind: Literal["commenter", "interlocutor"] = "commenter"
+
+
+def _probe_state(req: FilterProbe, text: str) -> str:
+    """Что увидит модель: у Собеседника — сообщение с контекстом беседы в том
+    же виде, что у слушателя."""
+    if req.kind == KIND_INTERLOCUTOR:
+        return interlocutor.sample_state(text, req.context)
+    return text
 
 
 def _model_config(raw: dict[str, Any]) -> post_filter.FilterConfig:
@@ -1224,8 +1240,13 @@ async def get_decisions_ask() -> post_filter.Ask:
 async def filter_preview(req: FilterProbe) -> dict:
     """Итоговый JSON запроса к Decisions — без вызова и без ключа."""
     config = _model_config(req.filter_config)
-    text = (req.text or "").strip() or FILTER_SAMPLE_TEXT
-    return {"request": post_filter.build_request(config, text)}
+    sample = (
+        INTERLOCUTOR_SAMPLE_TEXT
+        if req.kind == KIND_INTERLOCUTOR
+        else FILTER_SAMPLE_TEXT
+    )
+    text = (req.text or "").strip() or sample
+    return {"request": post_filter.build_request(config, _probe_state(req, text))}
 
 
 @router.post("/api/filter/test")
@@ -1251,7 +1272,7 @@ async def filter_test(
         )
     result = await post_filter.decide(
         config,
-        text,
+        _probe_state(req, text),
         api_key=key,
         base_url=row.openrouter_base_url if row is not None else None,
         ask=ask,
