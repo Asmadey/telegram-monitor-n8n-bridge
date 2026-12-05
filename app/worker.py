@@ -73,13 +73,14 @@ from app.services.channels import (
     commenter_verdict,
     describe_entity,
     entity_name,
+    interlocutor_verdict,
+    is_group,
 )
 from app.services.cleanup import purge_older_than
 from app.services.commenter_bot import KIND_BOT_ACTION, CommenterBot, expire_stale
 from app.services.commenter_listener import (
     KIND_COMMENT_POST,
     KIND_COMMENT_REPLY,
-    CommenterListener,
 )
 from app.services.commenter_pipeline import CommenterPipeline
 from app.services.commenter_replies import ReplyPipeline
@@ -92,6 +93,9 @@ from app.services.findings import (
     render_findings,
     response_schema,
 )
+from app.services.interlocutor import KIND_INTERLOCUTOR_MESSAGE, scrub_payload
+from app.services.interlocutor_listener import InterlocutorListener
+from app.services.interlocutor_pipeline import InterlocutorPipeline
 from app.services.jobs import (
     JOBS_CHANNEL,
     claim_next_job,
@@ -252,7 +256,13 @@ LANE_MIN_WAIT = 0.1
 # Что берёт дорожка: посты Комментатора и нажатия кнопок бота (15.9) — оба
 # ждёт человек. Исполняются под одним замком: «Отправить» публикует от того
 # же аккаунта и проходит тот же суточный лимит 15.4.
-LANE_KINDS = (KIND_COMMENT_POST, KIND_COMMENT_REPLY, KIND_BOT_ACTION)
+# Собеседник (15.37) — тот же замок: пишет от того же аккаунта.
+LANE_KINDS = (
+    KIND_COMMENT_POST,
+    KIND_COMMENT_REPLY,
+    KIND_BOT_ACTION,
+    KIND_INTERLOCUTOR_MESSAGE,
+)
 
 
 def _utcnow() -> datetime.datetime:
@@ -372,9 +382,10 @@ class Worker:
         self._is_leader = False
         self._fast_lane = tick is None
         self._comment_lock = asyncio.Lock()
-        # Слушатель Комментатора (15.7). Сессиймейкер — лениво, как у тика:
+        # Слушатель Комментатора (15.7) и групп Собеседника (15.36): один
+        # обработчик на аккаунт. Сессиймейкер — лениво, как у тика:
         # обработчику нужна СВОЯ сессия, а не сессия тика.
-        self.listener = CommenterListener(
+        self.listener = InterlocutorListener(
             pool=self.pool,
             telegram=self.telegram,
             sessionmaker=lambda: self._sessionmaker or get_sessionmaker(),
@@ -387,6 +398,8 @@ class Worker:
         self.replies = ReplyPipeline()
         # Кнопки бота подтверждения (15.9): задача `bot_action` от web.
         self.commenter_bot = CommenterBot()
+        # Конвейер Собеседника (15.37): задача `interlocutor_message`.
+        self.interlocutor = InterlocutorPipeline()
 
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
@@ -636,6 +649,26 @@ class Worker:
                         step.payload or payload, ensure_ascii=False
                     )
                     await db.commit()
+                raise JobDeferred(step.defer_until)
+        elif job.kind == KIND_INTERLOCUTOR_MESSAGE:
+            # Конвейер Собеседника (15.37). Текст человека и беседа в очереди
+            # не задерживаются: после шага payload стирается до адреса
+            # (`scrub_payload`) — нужное дальше лежит в строке журнала.
+            job_id = job.id
+            step = await self.interlocutor.run(
+                db,
+                job.user_id,
+                payload,
+                telegram=self.telegram,
+                llm_caller=senders.get("llm_caller"),
+            )
+            stored = await db.get(Job, job_id)
+            if stored is not None:
+                stored.payload_json = json.dumps(
+                    scrub_payload(step.payload or payload), ensure_ascii=False
+                )
+                await db.commit()
+            if step.defer_until is not None:
                 raise JobDeferred(step.defer_until)
         elif job.kind == KIND_BOT_ACTION:
             # Нажатие кнопки бота (15.9): web принял апдейт и поставил задачу,
@@ -1329,7 +1362,10 @@ class Worker:
         source_title = source.title
         # Комментатор (15.6) проверяется иначе: ему не читать историю, а
         # писать под постом — и проверка решает, работает ли канал вообще.
-        commenter = source.action_kind == "commenter"
+        # Собеседник (15.36) — та же механика: группу включает и выключает
+        # проверка, но условия свои (группа, аккаунт в ней, может писать).
+        interlocutor = source.action_kind == "interlocutor"
+        commenter = source.action_kind == "commenter" or interlocutor
         channels = list(
             await db.scalars(
                 select(MonitorChannel)
@@ -1424,7 +1460,11 @@ class Worker:
                         chat_title=source_title,
                     )
                     return {"status": "flood_wait", "checked": sum(tally.values())}
-                if commenter:
+                if interlocutor:
+                    verdict = await self._interlocutor_verdict(
+                        client, entity, spec, taken, handle, _flood
+                    )
+                elif commenter:
                     verdict = await self._commenter_verdict(
                         client, entity, spec, taken, handle, _flood
                     )
@@ -1561,6 +1601,43 @@ class Worker:
         if status is None:
             return None
         return commenter_verdict(entity, status, handle)
+
+    async def _interlocutor_verdict(
+        self, client, entity, spec: dict, taken: dict, handle: str, on_flood
+    ) -> tuple[str, str] | None:
+        """Исход по группе Собеседника (15.36): группа, аккаунт в ней, может
+        писать. None — FloodWait (обход прекращается целиком)."""
+        name = entity_name(entity) or spec["name"]
+        chat_id = int(getattr(entity, "id", 0) or 0)
+        twin = taken.get(chat_id)
+        if twin is not None:
+            return (
+                CHECK_DUPLICATE,
+                f"{describe_entity(entity)} «{name}» уже есть в источнике как "
+                f"«{twin}» — ответ ушёл бы дважды",
+            )
+        taken[chat_id] = spec["chat_target"]
+        if not is_group(entity):
+            return interlocutor_verdict(entity, None, handle)
+
+        async def _ask():
+            return await _within(
+                self.telegram.group_status(client, entity),
+                TELEGRAM_TIMEOUT,
+                f"группа {name}",
+            )
+
+        try:
+            status = await flood_guarded_call(_ask, on_flood_wait=on_flood)
+        except Exception as exc:  # noqa: BLE001 — одна группа не роняет обход
+            return (
+                CHECK_ERROR,
+                f"группа «{name}»: проверить не удалось — {_reason(exc)}. "
+                "Нажмите «Проверить» ещё раз",
+            )
+        if status is None:
+            return None
+        return interlocutor_verdict(entity, status, handle)
 
     async def _record_check(
         self,

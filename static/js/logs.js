@@ -20,7 +20,7 @@ let totalLogs = 0;
 
 // Человеческие названия событий Комментатора (15.12). Код события остаётся в
 // подсказке ячейки — по нему ищут в журнале процесса. Каждый `COMMENTER_*`
-// из app/ обязан быть здесь: test_181 собирает их из кода.
+// и `INTERLOCUTOR_*` из app/ обязан быть здесь: test_181 собирает их из кода.
 const EVENT_LABELS = {
   COMMENTER_SKIPPED_PRECHECK: 'Пропущен проверкой',
   COMMENTER_SKIPPED_AUTHOR: 'Пропущен автором',
@@ -40,6 +40,18 @@ const EVENT_LABELS = {
   COMMENTER_REPLY_SKIPPED: 'Ответ пропущен',
   COMMENTER_REPLY_AWAITING: 'Ответ ждёт подтверждения',
   COMMENTER_REPLY_ERROR: 'Ошибка ответа',
+  // Собеседник (15.37): ответы участникам групп
+  INTERLOCUTOR_SKIPPED_FILTER: 'Пропущено фильтром',
+  INTERLOCUTOR_SKIPPED_MODEL: 'Не подошёл по фильтру',
+  INTERLOCUTOR_FILTER_FAILED: 'Фильтр не ответил',
+  INTERLOCUTOR_SKIPPED_LIMIT: 'Пропущен по лимиту',
+  INTERLOCUTOR_SKIPPED: 'Пропущено',
+  INTERLOCUTOR_AWAITING: 'Ответ ждёт подтверждения',
+  INTERLOCUTOR_SENT: 'Ответ отправлен',
+  INTERLOCUTOR_REJECTED: 'Ответ отклонён',
+  INTERLOCUTOR_EXPIRED: 'Ответ устарел',
+  INTERLOCUTOR_ERROR: 'Ошибка Собеседника',
+  INTERLOCUTOR_PAUSED: 'Аккаунт на паузе',
 };
 
 const opsDb = document.getElementById('opsDb');

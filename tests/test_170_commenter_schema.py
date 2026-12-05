@@ -189,6 +189,9 @@ def test_one_comment_per_post_is_a_partial_unique_index():
         for i in table.indexes
         if i.unique
         and tuple(c.name for c in i.columns) == ("monitor_id", "chat_id", "post_id")
+        # с 15.34 у тех же колонок второй частичный ключ — `kind = 'chat'`
+        # («Собеседник»); первым в списке мог оказаться он
+        and "'chat'" not in str(i.dialect_options["sqlite"]["where"])
     ]
     assert found, "«один комментарий на пост» не держит база"
     where = {
@@ -223,7 +226,8 @@ def test_enumerations_live_as_constants():
     expected = {
         "COMMENTER_MODES": ("approve", "auto"),
         "PUBLISH_WAYS": ("ready", "placeholder"),
-        "COMMENT_KINDS": ("comment", "reply"),
+        # `chat` — ответ «Собеседника» участнику группы (15.34)
+        "COMMENT_KINDS": ("comment", "reply", "chat"),
         "COMMENT_STATUSES": (
             "skipped",
             "awaiting",

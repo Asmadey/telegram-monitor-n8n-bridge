@@ -217,9 +217,10 @@
           <div class="u-d-flex u-gap-sm u-mt-xs u-wrap-wrap">
             <button type="button" class="btn btn-secondary btn-sm" data-source-kind="digest">Сводка</button>
             <button type="button" class="btn btn-secondary btn-sm" data-source-kind="commenter">Комментатор</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-source-kind="interlocutor">Собеседник</button>
           </div>
           <p class="u-fs-caption u-c-body-mid u-mt-xs">
-            Сводка — по расписанию разбирает новые посты каналов и присылает итог в ленту и бота. Комментатор — пишет комментарий под новым постом канала от вашего Telegram-аккаунта.
+            Сводка — по расписанию разбирает новые посты каналов и присылает итог в ленту и бота. Комментатор — пишет комментарий под новым постом канала от вашего Telegram-аккаунта. Собеседник — отвечает участникам групп, где состоит ваш аккаунт, на подходящие вопросы.
           </p>
         </div>
         <form id="addSourceForm" hidden>
@@ -289,7 +290,7 @@
             <input type="text" id="commenterTitle" placeholder="Комментарии в каналах про ИИ" required spellcheck="false">
           </div>
           <div class="form-group">
-            <label for="commenterInitialChannel">Канал (необязательно):</label>
+            <label for="commenterInitialChannel" id="commenterChannelLabel">Канал (необязательно):</label>
             <div class="u-d-flex u-gap-sm u-items-flex-end">
               <input type="text" id="commenterInitialChannel" class="u-minw-0" name="initialChannel" placeholder="@channel или https://t.me/..." maxlength="255" spellcheck="false">
               <button class="btn btn-secondary btn-field u-ws-nowrap" type="button" data-dialog-input="commenterInitialChannel">Из диалогов</button>
@@ -298,7 +299,7 @@
           <!-- Поля Комментатора строит commenterFieldsMarkup (render.js); стоп-слова
                Комментатора — в его блоке «Фильтр перед ответом» (15.33) -->
           <div id="addCommenterFields"></div>
-          <button type="submit" class="btn btn-primary btn-block">Создать Комментатор</button>
+          <button type="submit" class="btn btn-primary btn-block" id="createCommenterBtn">Создать Комментатор</button>
         </form>
       </div>
 
@@ -622,6 +623,7 @@
               <option value="ALL">Все</option>
               <option value="digest">Сводка</option>
               <option value="commenter">Комментатор</option>
+              <option value="interlocutor">Собеседник</option>
             </select>
           </div>
           <div class="u-d-flex u-gap-sm u-items-center">

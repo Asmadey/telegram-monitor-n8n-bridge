@@ -12,7 +12,7 @@
 // канала пишет его владелец, а не сервис (0.4).
 
 import { apiFetch, apiGet } from './api.js';
-import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, presetFor, styleHint, writesNowText, filterBlockMarkup, filterConfigOf, formatThreshold, thresholdCaption, FILTER_MAX_ITEMS, FILTER_TYPES, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge } from './render.js';
+import { html, raw, formatIntervalHuman, formatNextRun, checkBadge, promptBadge, channelRowMarkup, commenterFieldsMarkup, commenterChannelRowMarkup, commenterCheckText, commentLogRowMarkup, presetFor, styleHint, writesNowText, filterBlockMarkup, filterConfigOf, formatThreshold, thresholdCaption, FILTER_MAX_ITEMS, FILTER_TYPES, sourceActionsMarkup, commenterStatusText, showToast, openModalAnimated, closeModalAnimated, scenarioBadge, isWriterKind } from './render.js';
 import { withSecret, clearSecret, fillSecretField } from './secrets.js';
 import { setFilterChatOptions } from './messages.js';
 
@@ -69,6 +69,25 @@ toggleAddSourceBtn.addEventListener('click', () => {
 // Первый шаг создания — тип (15.11). Формы скрыты разметкой, пока тип не
 // выбран: поля Сводки и Комментатора разные, и показывать их вперемешку
 // значит спрашивать интервал у того, у кого его нет.
+// Тип формы создания ответов: Комментатор или Собеседник (15.38) — одна
+// форма, поля строит commenterFieldsMarkup своего типа.
+let addKind = 'commenter';
+// Подписи формы создания по типу: у Собеседника адрес — группа.
+const ADD_LABELS = {
+  commenter: {
+    title: 'Комментарии в каналах про ИИ',
+    channel: 'Канал (необязательно):',
+    target: '@channel или https://t.me/...',
+    submit: 'Создать Комментатор',
+  },
+  interlocutor: {
+    title: 'Ответы в чатах про ИИ',
+    channel: 'Группа (необязательно):',
+    target: '@group или https://t.me/...',
+    submit: 'Создать Собеседника',
+  },
+};
+
 function chooseSourceKind(kind) {
   for (const button of sourceKindStep.querySelectorAll('[data-source-kind]')) {
     const chosen = button.dataset.sourceKind === kind;
@@ -76,9 +95,17 @@ function chooseSourceKind(kind) {
     button.classList.toggle('btn-secondary', !chosen);
   }
   addSourceForm.hidden = kind !== 'digest';
-  addCommenterForm.hidden = kind !== 'commenter';
+  addCommenterForm.hidden = !isWriterKind(kind);
   if (kind === 'digest') document.getElementById('sourceTitle').focus();
-  if (kind === 'commenter') void prepareCommenterForm();
+  if (isWriterKind(kind)) {
+    addKind = kind;
+    const labels = ADD_LABELS[kind];
+    document.getElementById('commenterTitle').placeholder = labels.title;
+    document.getElementById('commenterChannelLabel').textContent = labels.channel;
+    document.getElementById('commenterInitialChannel').placeholder = labels.target;
+    document.getElementById('createCommenterBtn').textContent = labels.submit;
+    void prepareCommenterForm(kind);
+  }
 }
 
 sourceKindStep.addEventListener('click', (event) => {
@@ -92,12 +119,20 @@ async function loadCommenterDefaults() {
   const res = await apiGet('/api/commenter/defaults');
   if (!res.ok) throw new Error('Не удалось загрузить настройки Комментатора');
   const data = await res.json();
-  stylePresets = (data.catalog && data.catalog.presets) || [];
+  const catalog = data.catalog || {};
+  stylePresets = { commenter: catalog.presets || [], interlocutor: catalog.interlocutor_presets || [] };
   return data;
 }
 
-// Пресеты стиля (15.25) — из последних загруженных умолчаний.
-let stylePresets = [];
+// Пресеты стиля (15.25) — из последних загруженных умолчаний, по типу: у
+// Собеседника свой список (15.38).
+let stylePresets = { commenter: [], interlocutor: [] };
+// Тип формы на контейнере: создание и окно источника могут быть разных типов.
+const formKinds = new Map();
+
+function presetsOf(container) {
+  return stylePresets[formKinds.get(container) || 'commenter'] || [];
+}
 
 // Список «Стиль комментария» и подпись «Сейчас пишет» — по тому, что сейчас
 // в полях: правка текста превращает пресет в «Свой», тумблер меняет подпись.
@@ -106,9 +141,10 @@ function syncStyle(container) {
   const writer = container.querySelector('[data-cf="writer_prompt"]');
   const factcheck = container.querySelector('[data-cf="factcheck_prompt"]');
   if (!select || !writer || !factcheck) return;
-  select.value = presetFor(writer.value, factcheck.value, stylePresets);
+  const presets = presetsOf(container);
+  select.value = presetFor(writer.value, factcheck.value, presets);
   const hint = container.querySelector('[data-style-hint]');
-  if (hint) hint.textContent = styleHint(select.value, stylePresets);
+  if (hint) hint.textContent = styleHint(select.value, presets);
 }
 
 function syncWritesNow(container) {
@@ -122,12 +158,14 @@ function syncCommenterForm(container) {
   syncWritesNow(container);
 }
 
-async function prepareCommenterForm() {
+async function prepareCommenterForm(kind = 'commenter') {
   addCommenterFields.innerHTML = html`<div class="u-c-mute u-fs-caption u-p-sm-0">Загрузка…</div>`;
   try {
     const defaults = await loadCommenterDefaults();
-    addCommenterFields.innerHTML = commenterFieldsMarkup(null, defaults, 'add');
-    initFilter(addCommenterFields, null, defaults);
+    if (addKind !== kind) return;  // пока грузилось, выбрали другой тип
+    formKinds.set(addCommenterFields, kind);
+    addCommenterFields.innerHTML = commenterFieldsMarkup(null, defaults, 'add', kind);
+    initFilter(addCommenterFields, null, defaults, kind);
     syncCommenterForm(addCommenterFields);
     void fillModelList(addCommenterFields);
     document.getElementById('commenterTitle').focus();
@@ -210,7 +248,7 @@ for (const container of [addCommenterFields, editCommenterFields]) {
 for (const container of [addCommenterFields, editCommenterFields]) {
   container.addEventListener('change', (event) => {
     if (!event.target.matches('[data-style-preset]')) return;
-    const preset = stylePresets.find(p => p.id === event.target.value);
+    const preset = presetsOf(container).find(p => p.id === event.target.value);
     if (!preset) return;
     const writer = container.querySelector('[data-cf="writer_prompt"]');
     const factcheck = container.querySelector('[data-cf="factcheck_prompt"]');
@@ -244,13 +282,23 @@ function collectCommenterFields(container) {
     daily_limit: number('daily_limit'),
     delay_min_seconds: number('delay_min_seconds'),
     delay_max_seconds: number('delay_max_seconds'),
-    replies_enabled: field('replies_enabled').checked,
-    replies_prompt: field('replies_prompt').value,
     factcheck_enabled: field('factcheck_enabled').checked,
     factcheck_links: field('factcheck_enabled').checked && field('factcheck_links').checked,
     factcheck_max_claims: number('factcheck_max_claims', 'Укажите, сколько утверждений проверять, числом'),
     factcheck_prompt: field('factcheck_prompt').value,
   };
+  // Ответы на ответы — только у Комментатора: у Собеседника полей нет, а
+  // присланные сервер отверг бы (15.34).
+  if (field('replies_enabled')) {
+    fields.replies_enabled = field('replies_enabled').checked;
+    fields.replies_prompt = field('replies_prompt').value;
+  }
+  // Контекст и паузы — только у Собеседника (15.38).
+  if (field('context_messages')) {
+    fields.context_messages = number('context_messages', 'Укажите, сколько сообщений контекста, числом');
+    fields.chat_cooldown_minutes = number('chat_cooldown_minutes', 'Заполните паузы чата и человека числами');
+    fields.person_cooldown_hours = number('person_cooldown_hours', 'Заполните паузы чата и человека числами');
+  }
   // Фильтр перед ответом (15.33) — из состояния блока. Прежние
   // precheck_enabled/skip_categories не шлются: присланные без конфига, они
   // вернули бы фильтр к переносу из старых полей.
@@ -286,9 +334,11 @@ function collectCommenterFields(container) {
 
 const filterStates = new Map();
 
-function initFilter(container, settings, defaults) {
+function initFilter(container, settings, defaults, kind = 'commenter') {
   filterStates.set(container, {
-    config: filterConfigOf(settings, defaults),
+    config: filterConfigOf(settings, defaults, kind),
+    kind,
+    context: '',
     defaults,
     view: 'form',
     preview: '',
@@ -339,7 +389,14 @@ function ensureRows(st) {
 function enterModel(st) {
   const c = st.config;
   const catalog = (st.defaults && st.defaults.catalog) || {};
-  const template = (catalog.filter_templates || {}).commenter;
+  const template = (catalog.filter_templates || {})[st.kind || 'commenter'];
+  // Собеседник (15.38): из «Ключевых слов» в «Модель» — его шаблон «Да/Нет»
+  // про ИИ, «Отбирает», порог 7,5; набранные слова остаются предфильтром.
+  if (st.kind === 'interlocutor' && template && !c.question) {
+    for (const key of ['type', 'question', 'yes', 'no', 'threshold', 'direction']) c[key] = template[key];
+    c.options = JSON.parse(JSON.stringify(template.options || []));
+    c.levels = [...(template.levels || [])];
+  }
   if (template && c.type === 'choice' && !c.options.some(o => o.label)) {
     c.options = JSON.parse(JSON.stringify(template.options || []));
     if (!c.question) c.question = template.question || '';
@@ -366,7 +423,10 @@ function chooseFilterTab(container, attr, id) {
 async function filterRequest(path, st, text) {
   const res = await apiFetch(path, {
     method: 'POST',
-    body: { filter_config: st.config, text },
+    // Собеседник (15.35): пример — сообщение с контекстом беседы
+    body: st.kind === 'interlocutor'
+      ? { filter_config: st.config, text, context: st.context || '', kind: 'interlocutor' }
+      : { filter_config: st.config, text },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -464,6 +524,8 @@ for (const container of [addCommenterFields, editCommenterFields]) {
       st.config.levels[Number(el.dataset.index)] = el.value;
     } else if (el.matches('[data-filter-sample]')) {
       st.sample = el.value;
+    } else if (el.matches('[data-filter-context]')) {
+      st.context = el.value;
     }
   });
   container.addEventListener('click', (event) => {
@@ -607,8 +669,8 @@ function renderSources() {
       <div class="channel-meta-group">
         <div class="meta-pills-row">${raw(channelChips(s))}</div>
         <div class="meta-timeline-row">
-          ${s.action_kind === 'commenter' ? raw(html`
-          <span class="timeline-segment" title="Режим Комментатора">${commenterStatusText(s, new Date())}</span>`) : raw(html`
+          ${isWriterKind(s.action_kind) ? raw(html`
+          <span class="timeline-segment" title="Режим источника">${commenterStatusText(s, new Date())}</span>`) : raw(html`
           <span class="timeline-segment">${raw(formatIntervalHuman(s.interval_minutes))}</span>
           <span class="timeline-divider">•</span>
           <span class="timeline-segment" title="Время последнего прогона">
@@ -696,7 +758,7 @@ addCommenterForm.addEventListener('submit', (event) => {
   event.preventDefault();
   if (!addCommenterFields.querySelector('[data-cf="mode"]')) return;
   void saveNewSource(addCommenterForm, document.getElementById('commenterTitle'), {
-    action_kind: 'commenter',
+    action_kind: addKind,
     commenter: collectCommenterFields(addCommenterFields),
   });
 });
@@ -715,12 +777,15 @@ function renderChannelRows() {
     `;
     return;
   }
-  const row = isCommenter(editing) ? commenterChannelRowMarkup : channelRowMarkup;
+  const kind = editing.action_kind;
+  const row = isCommenter(editing) ? (c) => commenterChannelRowMarkup(c, kind) : channelRowMarkup;
   editChannelsList.innerHTML = editing.channels.map(row).join('');
 }
 
+// Источник с настройками ответов: Комментатор или Собеседник (15.38) — одно
+// окно, одна строка настроек, один журнал.
 function isCommenter(source) {
-  return Boolean(source) && source.action_kind === 'commenter';
+  return Boolean(source) && isWriterKind(source.action_kind);
 }
 
 // Сколько браузерный сеанс не повторяет проверку одного источника (13.7).
@@ -814,7 +879,7 @@ function applyCheckVerdicts(channels) {
       mine.is_active = incoming.is_active;
     }
     const text = row.querySelector('[data-check-text]');
-    if (text) text.textContent = commenterCheckText(incoming);
+    if (text) text.textContent = commenterCheckText(incoming, editing && editing.action_kind);
     const dot = row.querySelector('.check-dot');
     if (!dot) continue;
     const badge = checkBadge(incoming);
@@ -877,8 +942,9 @@ async function prepareCommenterWindow(publicId) {
   try {
     const defaults = await loadCommenterDefaults();
     if (!editing || editing.public_id !== publicId) return;
-    editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit');
-    initFilter(editCommenterFields, editing.commenter, defaults);
+    formKinds.set(editCommenterFields, editing.action_kind);
+    editCommenterFields.innerHTML = commenterFieldsMarkup(editing.commenter, defaults, 'edit', editing.action_kind);
+    initFilter(editCommenterFields, editing.commenter, defaults, editing.action_kind);
     syncCommenterForm(editCommenterFields);
     commenterSnapshot = commenterFormState();
     void fillModelList(editCommenterFields);
@@ -1015,9 +1081,10 @@ addChannelBtn.addEventListener('click', async () => {
     editing.channels.push(body);
     newChannelTarget.value = '';
     renderChannelRows();
-    showToast(commenter
-      ? 'Канал добавлен — он включится, когда пройдёт проверку'
-      : 'Канал добавлен — задайте лимит и промпт');
+    let added = 'Канал добавлен — задайте лимит и промпт';
+    if (commenter) added = 'Канал добавлен — он включится, когда пройдёт проверку';
+    if (editing.action_kind === 'interlocutor') added = 'Группа добавлена — она включится, когда пройдёт проверку';
+    showToast(added);
     if (commenter) {
       // Проверку сервер уже поставил вместе с каналом — ждём её вердикт.
       void waitForVerdicts(editing.public_id, ++checkSession);
@@ -1178,6 +1245,8 @@ async function saveCommenter() {
   });
   if (!patched.ok) await fail(patched, 'Не удалось сохранить источник');
   for (const row of editChannelsList.querySelectorAll('[data-channel-row]')) {
+    // у группы Собеседника способа публикации нет (15.38) — сохранять нечего
+    if (!row.querySelector('[data-publish-way]')) continue;
     const res = await apiFetch(`/api/sources/${id}/channels/${Number(row.dataset.channelRow)}`, {
       method: 'PATCH',
       body: {

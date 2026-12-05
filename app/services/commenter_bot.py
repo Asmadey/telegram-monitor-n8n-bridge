@@ -20,7 +20,12 @@
 - **ответ на ответ** (15.10, `kind='reply'`) идёт теми же кнопками: в
   сообщении — что это ответ человеку и цитата его реплики, «Отправить»
   публикует его `publish_reply` в ветку, «Изменить» переписывает с промптом
-  ответов источника.
+  ответов источника;
+- **ответ Собеседника** (15.37, `kind='chat'`) — те же кнопки: в сообщении
+  название группы, цитата человека с 1–2 строками беседы и «Открыть
+  сообщение» (у публичной группы); «Отправить» ещё раз сверяет паузы чата и
+  человека и отвечает reply на его сообщение; события — сценарий
+  `interlocutor`.
 
 **Кто что делает.** Апдейт Telegram принимает web (`app/api/bot.py`): он
 проверяет путь, секрет и отправителя, отвечает на нажатие и ставит задачу
@@ -166,11 +171,50 @@ def _is_reply(entry: CommentLog) -> bool:
     return entry.kind == "reply"
 
 
+def _is_chat(entry: CommentLog) -> bool:
+    """Ответ Собеседника участнику группы (15.37)."""
+    return entry.kind == "chat"
+
+
+# Строк беседы над цитатой человека в сообщении бота (решение владельца: 1–2).
+CONTEXT_SHOWN = 2
+
+
+def _chat_quote(entry: CommentLog) -> str:
+    """Цитата: последние строки беседы и сообщение человека — экранировано."""
+    esc = html.escape
+    context = [row for row in (entry.chat_context or "").splitlines() if row.strip()]
+    lines = [esc(row[:SUMMARY_SHOWN]) for row in context[-CONTEXT_SHOWN:]]
+    name = entry.reply_to_sender_name or "Участник"
+    said = (entry.reply_to_text or "")[:SUMMARY_SHOWN]
+    lines.append(f"<b>{esc(name)}:</b> {esc(said)}")
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def _scenario(entry: CommentLog) -> str:
+    return "interlocutor" if _is_chat(entry) else "commenter"
+
+
 def approval_text(entry: CommentLog, *, hint: bool = True) -> str:
     """Текст сообщения на подтверждение. Всё, что пришло извне (название
     канала, суть, черновик), экранируется: это HTML для Telegram."""
     esc = html.escape
     title = entry.chat_title or "канал"
+    if _is_chat(entry):
+        lines = [
+            "<b>Ответ ждёт подтверждения</b>",
+            f"Группа: <b>{esc(title)}</b>",
+            _chat_quote(entry),
+        ]
+        if entry.post_url:
+            lines.append(f'<a href="{esc(entry.post_url)}">Открыть сообщение</a>')
+        reply = entry.comment_text or ""
+        shown = reply if len(reply) <= COMMENT_SHOWN else reply[:COMMENT_SHOWN] + "…"
+        lines += ["", "<b>Предлагаемый ответ:</b>", esc(shown)]
+        block = factcheck_block(entry.factcheck_json)
+        if block:
+            lines += ["", block]
+        return "\n".join(lines)
     if _is_reply(entry):
         # ответ на ответ (15.10): видно, что это ответ человеку, и что он сказал
         lines = [
@@ -399,12 +443,14 @@ def failure_text(entry: CommentLog, reason: str) -> str:
     line = _URL.sub("", _URL_TAIL.sub("", " ".join(str(reason).split()))).strip()
     if len(line) > FAILURE_SHOWN:
         line = line[:FAILURE_SHOWN] + "…"
+    chat = _is_chat(entry)
     lines = [
         "<b>Черновик не готов</b>",
-        f"Канал: <b>{esc(entry.chat_title or 'канал')}</b>",
+        f"{'Группа' if chat else 'Канал'}: <b>{esc(entry.chat_title or 'канал')}</b>",
     ]
     if entry.post_url:
-        lines.append(f'<a href="{esc(entry.post_url)}">Открыть пост</a>')
+        label = "Открыть сообщение" if chat else "Открыть пост"
+        lines.append(f'<a href="{esc(entry.post_url)}">{label}</a>')
     lines.append(f"Причина: {esc(line or 'автор не ответил')}")
     return "\n".join(lines)
 
@@ -446,7 +492,7 @@ async def expire_entry(db, entry: CommentLog) -> None:
 
     Ничего не отправлено; заготовка способа Б, если висит, остаётся под
     постом — это пометка в строке."""
-    from app.services.commenter_pipeline import SCENARIO
+    from app.services.interlocutor import EVENT_EXPIRED as CHAT_EXPIRED
 
     entry.status = "expired"
     entry.bot_state = None
@@ -464,12 +510,12 @@ async def expire_entry(db, entry: CommentLog) -> None:
     await add_log(
         db,
         entry.user_id,
-        EVENT_EXPIRED,
+        CHAT_EXPIRED if _is_chat(entry) else EVENT_EXPIRED,
         ". ".join(parts),
         status="SKIPPED",
         chat_id=entry.chat_id,
         chat_title=entry.chat_title,
-        scenario=SCENARIO,
+        scenario=_scenario(entry),
     )
 
 
@@ -591,13 +637,13 @@ class CommenterBot:
     # ------------------------------------------------------------------
 
     async def _log(self, db, entry: CommentLog, event: str, what: str, status: str):
-        from app.services.commenter_pipeline import SCENARIO
-
-        parts = [what, f"Канал «{entry.chat_title or entry.chat_id}»"]
+        chat = _is_chat(entry)
+        where = "Группа" if chat else "Канал"
+        parts = [what, f"{where} «{entry.chat_title or entry.chat_id}»"]
         if entry.post_url:
-            parts.append(f"Пост: {entry.post_url}")
+            parts.append(f"{'Сообщение' if chat else 'Пост'}: {entry.post_url}")
         if entry.comment_url:
-            parts.append(f"Комментарий: {entry.comment_url}")
+            parts.append(f"{'Ответ' if chat else 'Комментарий'}: {entry.comment_url}")
         await add_log(
             db,
             entry.user_id,
@@ -606,7 +652,7 @@ class CommenterBot:
             status=status,
             chat_id=entry.chat_id,
             chat_title=entry.chat_title,
-            scenario=SCENARIO,
+            scenario=_scenario(entry),
         )
 
     async def _expire(self, db, chat, entry: CommentLog, *, answered: bool) -> None:
@@ -634,8 +680,15 @@ class CommenterBot:
             approval_text(entry, hint=False) + "\n\n" + outcome,
             buttons=False,
         )
-        what = "Ответ отклонён" if _is_reply(entry) else "Комментарий отклонён"
-        await self._log(db, entry, EVENT_REJECTED, what, "SKIPPED")
+        from app.services.interlocutor import EVENT_REJECTED as CHAT_REJECTED
+
+        what = (
+            "Ответ отклонён"
+            if _is_reply(entry) or _is_chat(entry)
+            else "Комментарий отклонён"
+        )
+        event = CHAT_REJECTED if _is_chat(entry) else EVENT_REJECTED
+        await self._log(db, entry, event, what, "SKIPPED")
 
     async def _ask_input(self, db, chat, entry: CommentLog) -> None:
         repo = TenantRepo(db, entry.user_id)
@@ -667,7 +720,7 @@ class CommenterBot:
         # Слой 15.4 тянет пул MTProto-клиентов: импорт здесь, а не наверху —
         # web берёт из модуля только разбор кнопок, и пул в его процесс
         # попадать не должен (test_40).
-        from app.services import outbound
+        from app.services import interlocutor, outbound
         from app.services.commenter_pipeline import (
             EVENT_REPLACED,
             EVENT_REPLY_ERROR,
@@ -680,7 +733,8 @@ class CommenterBot:
             _reason,
         )
 
-        reply = _is_reply(entry)
+        is_chat = _is_chat(entry)
+        reply = _is_reply(entry) or is_chat
         text = entry.comment_text or ""
         # метки источников `[N]` — не адреса: запреты проверяются без них,
         # как в слое 15.4
@@ -696,9 +750,25 @@ class CommenterBot:
             return Step()
         settings, channel = loaded
         links = factcheck.send_links(await package_of(db, entry), settings)
-        if reply and not settings.replies_enabled:
+        if _is_reply(entry) and not settings.replies_enabled:
             await self._keep(db, chat, entry, "ответы на ответы у источника выключены")
             return Step()
+        if is_chat:
+            # Собеседник (15.37): паузы чата и человека — ещё раз перед
+            # отправкой; кнопки остаются — пауза кончится, можно нажать снова
+            cut = await interlocutor.limit_reason(
+                db,
+                entry.user_id,
+                chat_id=entry.chat_id,
+                sender_id=int(entry.reply_to_sender_id or 0),
+                chat_cooldown_minutes=int(settings.chat_cooldown_minutes or 0),
+                person_cooldown_hours=int(settings.person_cooldown_hours or 0),
+                now=_utcnow(),
+                exclude_id=entry.id,
+            )
+            if cut is not None:
+                await self._keep(db, chat, entry, cut)
+                return Step()
         try:
             client = await telegram.client_for(db, entry.user_id)
         except Exception as exc:  # noqa: BLE001 — исход сообщается владельцу
@@ -767,7 +837,11 @@ class CommenterBot:
                 approval_text(entry, hint=False) + "\n\n" + outcome,
                 buttons=False,
             )
-            if reply:
+            if is_chat:
+                await self._log(
+                    db, entry, interlocutor.EVENT_SENT, "Ответ отправлен", "SENT"
+                )
+            elif reply:
                 await self._log(
                     db, entry, EVENT_REPLY_SENT, "Ответ опубликован", "SENT"
                 )
@@ -796,7 +870,9 @@ class CommenterBot:
             outbound.FORBIDDEN_CONTENT,
             outbound.PAUSED,
         )
-        if reply:
+        if is_chat:
+            event = interlocutor.EVENT_SKIPPED if skipped else interlocutor.EVENT_ERROR
+        elif reply:
             event = EVENT_REPLY_SKIPPED if skipped else EVENT_REPLY_ERROR
         else:
             event = EVENT_SKIPPED if skipped else EVENT_SEND_ERROR
@@ -928,11 +1004,25 @@ class CommenterBot:
                 )
             ).first()
         reply = _is_reply(entry)
+        is_chat = _is_chat(entry)
         # тот же пакет источников, что у черновика (15.21): без нового поиска
         package = await package_of(db, entry)
         links = factcheck.send_links(package, settings) if settings else None
         rules = PLATFORM_RULES
-        if reply:
+        if is_chat:
+            # Собеседник (15.37): его стиль (пресет «Помогающий эксперт» и др.)
+            from app.services.commenter_prompts import (
+                DEFAULT_INTERLOCUTOR_FACTCHECK_PROMPT,
+                DEFAULT_INTERLOCUTOR_PROMPT,
+            )
+
+            if links is not None:
+                head = ((settings.factcheck_prompt if settings else "") or "").strip()
+                head = head or DEFAULT_INTERLOCUTOR_FACTCHECK_PROMPT
+            else:
+                head = ((settings.writer_prompt if settings else "") or "").strip()
+                head = head or DEFAULT_INTERLOCUTOR_PROMPT
+        elif reply:
             head = ((settings.replies_prompt if settings else "") or "").strip()
             head = head or DEFAULT_REPLY_PROMPT
         elif links is not None:
@@ -951,10 +1041,20 @@ class CommenterBot:
         if writer.note and writer.note not in (entry.error or ""):
             _note(entry, writer.note)
         provider, caller = writer.provider, writer.caller
-        content: dict[str, Any] = {
-            "канал": entry.chat_title or "",
-            "суть поста": entry.post_summary or "",
-        }
+        content: dict[str, Any]
+        if is_chat:
+            content = {
+                "группа": entry.chat_title or "",
+                "контекст чата": [
+                    row for row in (entry.chat_context or "").splitlines() if row
+                ],
+                "сообщение участника": entry.reply_to_text or "",
+            }
+        else:
+            content = {
+                "канал": entry.chat_title or "",
+                "суть поста": entry.post_summary or "",
+            }
         if reply:
             content["ответ собеседника"] = entry.reply_to_text or ""
         evidence = factcheck.Evidence.from_json(package) if links is not None else None

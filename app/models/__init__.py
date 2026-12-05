@@ -47,7 +47,8 @@ BigIntPK = BigInteger().with_variant(Integer, "sqlite")
 # Константами, а не строками по месту: опечатка в «approve» жила бы до первого
 # прогона, а здесь её ловит любой импорт.
 # Тип действия источника (15.1) — он же сценарий записи журнала (`logs`).
-ACTION_KINDS = ("digest", "commenter")
+# `interlocutor` — «Собеседник» (15.34): отвечает участникам групп.
+ACTION_KINDS = ("digest", "commenter", "interlocutor")
 # Активный LLM-провайдер кабинета (15.2): через него пишется весь текст —
 # и «Сводка», и комментарии. Классификация (15.3) всегда идёт через
 # OpenRouter: structured output облако Ollama не умеет.
@@ -58,8 +59,9 @@ COMMENTER_MODES = ("approve", "auto")
 # Способ публикации у канала: `ready` — сразу готовый текст; `placeholder` —
 # сначала заготовка (чтобы успеть первым), затем замена на готовый текст.
 PUBLISH_WAYS = ("ready", "placeholder")
-# Запись журнала: комментарий под постом или ответ на ответ под ним.
-COMMENT_KINDS = ("comment", "reply")
+# Запись журнала: комментарий под постом, ответ на ответ под ним или ответ
+# «Собеседника» на сообщение участника группы (`chat`, 15.34).
+COMMENT_KINDS = ("comment", "reply", "chat")
 COMMENT_STATUSES = (
     "skipped",
     "awaiting",
@@ -71,6 +73,11 @@ COMMENT_STATUSES = (
     # не подтверждён за 24 часа (15.29): кнопки бота сняты, ничего не ушло
     "expired",
 )
+# Статусы журнала, при которых наше сообщение ЛЕЖИТ в группе: отправлено,
+# заменено и «не заменено» (заготовка осталась висеть). Константа модели, а не
+# слоя исходящих действий: лимиты «Собеседника» (15.34) читает и web, которому
+# пул Telethon из `outbound` не положен (test_40).
+OUT_STATUSES = ("sent", "replaced", "not_replaced")
 # Версия черновика (15.28): `model` — первый текст модели, `rewrite` — модель
 # переписала по указанию владельца, `owner` — текст владельца через «=».
 DRAFT_SOURCES = ("model", "rewrite", "owner")
@@ -771,6 +778,19 @@ class CommenterSettings(Base):
     factcheck_social: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list, server_default=sa_text("'[]'")
     )
+    # «Собеседник» (15.34): сколько предыдущих сообщений чата видят фильтр и
+    # автор; в одном чате — не чаще 1 ответа в N минут; одному человеку — не
+    # чаще 1 ответа в N часов. У Комментатора не действуют. Серверные
+    # умолчания обязательны: старый код вставляет строки без этих колонок.
+    context_messages: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    chat_cooldown_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10, server_default="10"
+    )
+    person_cooldown_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=24, server_default="24"
+    )
     # пауза (лимит Telegram, бан в группе): до какого момента не писать и почему
     paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pause_reason: Mapped[str | None] = mapped_column(String(64))
@@ -795,6 +815,14 @@ class CommenterSettings(Base):
         CheckConstraint(
             "factcheck_max_claims >= 1 AND factcheck_max_claims <= 5",
             name="ck_commenter_settings_factcheck_max_claims",
+        ),
+        CheckConstraint(
+            "context_messages >= 0 AND context_messages <= 20",
+            name="ck_commenter_settings_context_messages",
+        ),
+        CheckConstraint(
+            "chat_cooldown_minutes >= 0 AND person_cooldown_hours >= 0",
+            name="ck_commenter_settings_cooldowns",
         ),
     )
 
@@ -872,6 +900,12 @@ class CommentLog(Base):
     reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
     reply_to_sender_id: Mapped[int | None] = mapped_column(BigInteger)
     reply_to_text: Mapped[str | None] = mapped_column(Text)
+    # «Собеседник» (15.34): имя автора сообщения в группе (его id — в
+    # `reply_to_sender_id`) и контекст беседы, который видели фильтр и автор.
+    # Текст и контекст хранятся, только если сообщение прошло фильтр: у
+    # отсеянного — автор, время и причина (решение владельца).
+    reply_to_sender_name: Mapped[str | None] = mapped_column(String(255))
+    chat_context: Mapped[str | None] = mapped_column(Text)
     # Проверка фактов (15.20): утверждения, источники пакета `[1]..[K]`,
     # вердикты автора, причина сбоя, кредиты Tavily — `factcheck.Evidence`.
     # Ответы на ответы берут пакет отсюда, у корня ветки (без нового поиска),
@@ -918,6 +952,19 @@ class CommentLog(Base):
             unique=True,
             postgresql_where=sa_text("kind = 'reply'"),
             sqlite_where=sa_text("kind = 'reply'"),
+        ),
+        # «Одно решение на сообщение группы» у источника-Собеседника (15.34):
+        # ни повтор обновления Telegram, ни двойная задача не дают второго
+        # ответа. Ключ — у каждой строки `chat`, и у отсеянной тоже: решение
+        # «не отвечаем» по этому сообщению уже принято.
+        Index(
+            "uq_comment_log_one_chat_answer",
+            "monitor_id",
+            "chat_id",
+            "post_id",
+            unique=True,
+            postgresql_where=sa_text("kind = 'chat'"),
+            sqlite_where=sa_text("kind = 'chat'"),
         ),
         Index("ix_comment_log_user_created", "user_id", "created_at"),
     )

@@ -17,11 +17,33 @@ from telethon.tl import functions, types
 from app.db import TenantRepo
 from app.models import TelegramAccount
 from app.security.crypto import decrypt
-from app.services.channels import DiscussionStatus
+from app.services.channels import DiscussionStatus, GroupStatus
 from app.services.messages import fetch_channel_messages
 from app.services.tg_credentials import require_credentials
 
 logger = logging.getLogger(__name__)
+
+
+def _forbids(rights) -> bool:
+    """Права запрещают писать: читать или слать сообщения/текст."""
+    return bool(
+        rights is not None
+        and (
+            getattr(rights, "view_messages", False)
+            or getattr(rights, "send_messages", False)
+            or getattr(rights, "send_plain", False)
+        )
+    )
+
+
+def _write_banned(group) -> bool:
+    """Личный запрет или общий (создатель и админ общий обходят)."""
+    privileged = bool(
+        getattr(group, "creator", False) or getattr(group, "admin_rights", None)
+    )
+    return _forbids(getattr(group, "banned_rights", None)) or (
+        not privileged and _forbids(getattr(group, "default_banned_rights", None))
+    )
 
 
 def _mode(html: bool) -> str | None:
@@ -128,22 +150,7 @@ class TelegramGateway:
                 write_banned=True,
             )
 
-        def _forbids(rights) -> bool:
-            return bool(
-                rights is not None
-                and (
-                    getattr(rights, "view_messages", False)
-                    or getattr(rights, "send_messages", False)
-                    or getattr(rights, "send_plain", False)
-                )
-            )
-
-        privileged = bool(
-            getattr(group, "creator", False) or getattr(group, "admin_rights", None)
-        )
-        banned = _forbids(getattr(group, "banned_rights", None)) or (
-            not privileged and _forbids(getattr(group, "default_banned_rights", None))
-        )
+        banned = _write_banned(group)
         return DiscussionStatus(
             linked_chat_id=linked,
             subscribed=subscribed,
@@ -152,6 +159,44 @@ class TelegramGateway:
             join_to_send=bool(getattr(group, "join_to_send", False)),
             write_banned=banned,
         )
+
+    async def group_status(self, client, entity) -> GroupStatus:
+        """Что аккаунт может в группе Собеседника: факты для проверки 15.36.
+
+        Свежие флаги — из ответа сервера (`getFullChannel` у супергруппы,
+        `getFullChat` у обычной группы), а не из кэша сущностей: `left` и
+        права в кэше могли устареть. Сущность — запасной ход. Тайм-аут и
+        FloodWait — у вызывающего (воркер)."""
+        if isinstance(entity, types.Channel):
+            result = await client(functions.channels.GetFullChannelRequest(entity))
+        else:
+            result = await client(
+                functions.messages.GetFullChatRequest(chat_id=entity.id)
+            )
+        chats = {getattr(chat, "id", None): chat for chat in result.chats or []}
+        own = chats.get(getattr(entity, "id", None), entity)
+        if isinstance(own, (types.ChannelForbidden, types.ChatForbidden)):
+            return GroupStatus(in_group=False, write_banned=True)
+        left = bool(getattr(own, "left", False) or getattr(own, "deactivated", False))
+        return GroupStatus(in_group=not left, write_banned=_write_banned(own))
+
+    async def chat_history(self, client, chat_id: int, *, limit: int, max_id: int):
+        """Сообщения группы раньше `max_id` — дочитка контекста Собеседника
+        (15.36), новые сначала. Голый кэш после перезапуска — прогрев и
+        вторая попытка, как у ответа."""
+        try:
+            return list(await client.get_messages(chat_id, limit=limit, max_id=max_id))
+        except ValueError:
+            await self.prime(client)
+            return list(await client.get_messages(chat_id, limit=limit, max_id=max_id))
+
+    async def chat_message(self, client, chat_id: int, message_id: int):
+        """Одно сообщение группы (на которое ответили) или None."""
+        try:
+            return await client.get_messages(chat_id, ids=message_id)
+        except ValueError:
+            await self.prime(client)
+            return await client.get_messages(chat_id, ids=message_id)
 
     # --- Запись от аккаунта (15.4). Заслоны — в app/services/outbound.py:
     # шлюз только делает вызов, решать, можно ли писать, — не его дело.

@@ -77,6 +77,11 @@ Telethon после перезапуска ничего не вернёт. По�
 
 Догона у ответов нет: реплика старше 15 минут не отвечается, а к
 перезапуску воркера свежих почти не остаётся.
+
+**Собеседник (15.36).** Группы активных Собеседников (`interlocutor`) — в
+том же наборе чатов того же обработчика (`talk`); их сообщения уходят в
+`on_chat_message`, которое живёт в `interlocutor_listener.InterlocutorListener`
+(подкласс: воркер создаёт его). Здесь — только сверка набора и развилка.
 """
 
 from __future__ import annotations
@@ -120,6 +125,7 @@ logger = logging.getLogger(__name__)
 KIND_COMMENT_POST = "comment_post"
 KIND_COMMENT_REPLY = "comment_reply"
 ACTION_COMMENTER = "commenter"
+ACTION_INTERLOCUTOR = "interlocutor"
 # Событие «Логов» (сценарий `commenter`): пост отсеян фильтром слушателя
 # (15.27). Остальные `COMMENTER_*` — в commenter_pipeline.
 EVENT_SKIPPED_FILTER = "COMMENTER_SKIPPED_FILTER"
@@ -314,6 +320,8 @@ class _Registration:
     chats: frozenset[int]
     # группы обсуждения (15.10) — подмножество `chats`
     groups: frozenset[int] = frozenset()
+    # группы Собеседников (15.36) — подмножество `chats`, id как в базе
+    talk: frozenset[int] = frozenset()
 
 
 class CommenterListener:
@@ -419,20 +427,53 @@ class CommenterListener:
             groups.setdefault(user_id, set()).add(int(chat_id))
         return groups
 
+    async def _wanted_talk(self, db) -> dict[int, set[int]]:
+        """{user_id: {id группы}} — группы Собеседников (15.36): источник
+        включён и не на паузе, группа включена проверкой и с известным id.
+        Мимо `TenantRepo` — по той же причине, что `_wanted`."""
+        now = _utcnow()
+        rows = await db.execute(
+            select(
+                Monitor.user_id,
+                MonitorChannel.chat_id,
+                CommenterSettings.paused_until,
+            )
+            .join(MonitorChannel, MonitorChannel.monitor_id == Monitor.id)
+            .outerjoin(CommenterSettings, CommenterSettings.monitor_id == Monitor.id)
+            .where(
+                Monitor.action_kind == ACTION_INTERLOCUTOR,
+                Monitor.is_active.is_(True),
+                MonitorChannel.is_active.is_(True),
+                MonitorChannel.chat_id.is_not(None),
+            )
+        )
+        talk: dict[int, set[int]] = {}
+        for user_id, chat_id, paused_until in rows:
+            until = _aware(paused_until)
+            if until is not None and until > now:
+                continue
+            talk.setdefault(user_id, set()).add(int(chat_id))
+        return talk
+
     async def reconcile(self, db) -> dict[str, int]:
         """Привести обработчики к базе. Упавший тенант не роняет остальных."""
         wanted = await self._wanted(db)
         groups = await self._wanted_groups(db)
+        talk = await self._wanted_talk(db)
         # снимок сделан — читающая транзакция тика не держится на время сети
         await db.commit()
-        users = set(wanted) | set(groups)
+        users = set(wanted) | set(groups) | set(talk)
         for user_id in sorted((self._pinned | set(self._registered)) - users):
             await self._detach(user_id)
         for user_id in sorted(users):
             channels = wanted.get(user_id, {})
             try:
                 await self._attach(
-                    db, user_id, channels, frozenset(groups.get(user_id, ()))
+                    db,
+                    user_id,
+                    channels,
+                    frozenset(groups.get(user_id, ())),
+                    frozenset(talk.get(user_id, ())),
                 )
             except Exception as exc:  # noqa: BLE001 — один аккаунт не роняет тик
                 # каналы сняты в словари до цикла — откат их не обесценит
@@ -462,6 +503,7 @@ class CommenterListener:
         user_id: int,
         channels: dict[int, dict],
         groups: frozenset[int] = frozenset(),
+        talk: frozenset[int] = frozenset(),
     ) -> None:
         registration = self._registered.get(user_id)
         if registration is None and await account_retry_after(db, user_id):
@@ -501,7 +543,7 @@ class CommenterListener:
                 return
             fresh = True
 
-        chats = frozenset(channels) | groups
+        chats = frozenset(channels) | groups | talk
         if registration is not None and not fresh and registration.chats == chats:
             return  # уже слушает ровно это — повторный тик ничего не плодит
 
@@ -512,12 +554,14 @@ class CommenterListener:
                 logger.debug("старый обработчик не снят: %s", type(exc).__name__)
         handler = self._make_handler(user_id)
         client.add_event_handler(handler, events.NewMessage(chats=sorted(chats)))
-        self._registered[user_id] = _Registration(client, handler, chats, groups)
+        self._registered[user_id] = _Registration(client, handler, chats, groups, talk)
         logger.info(
-            "слушатель Комментатора тенанта %s: каналов %d, групп обсуждения %d",
+            "слушатель тенанта %s: каналов %d, групп обсуждения %d, групп "
+            "Собеседника %d",
             user_id,
             len(channels),
             len(groups),
+            len(talk),
         )
         if fresh:
             await self._catch_up(db, client, user_id, list(channels.values()))
@@ -599,8 +643,16 @@ class CommenterListener:
         async def _on_new_message(event) -> None:
             try:
                 if getattr(event, "is_group", False):
-                    # группа обсуждения: только ответы на наши сообщения (15.10)
                     registration = self._registered.get(user_id)
+                    if registration is not None and registration.talk.intersection(
+                        chat_keys(int(event.chat_id))
+                    ):
+                        # группа Собеседника (15.36): сообщения участников
+                        await self.on_chat_message(
+                            user_id, event.chat_id, event.message
+                        )
+                        return
+                    # группа обсуждения: только ответы на наши сообщения (15.10)
                     if registration is not None and registration.groups:
                         await self.on_reply(user_id, event.chat_id, event.message)
                     return
@@ -611,6 +663,10 @@ class CommenterListener:
                 )
 
         return _on_new_message
+
+    async def on_chat_message(self, user_id: int, chat_id: int, message) -> int:
+        """Сообщение группы Собеседника — `InterlocutorListener` (15.36)."""
+        return 0
 
     async def on_message(self, user_id: int, chat_id: int, message) -> int:
         """Поставить `comment_post` по каждому Комментатору канала. Сколько

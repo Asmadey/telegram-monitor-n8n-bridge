@@ -34,12 +34,15 @@ from app.models import (
     SentMessage,
 )
 from app.security.ratelimit import allow
-from app.services import decisions, factcheck, post_filter, tavily
+from app.services import decisions, factcheck, interlocutor, post_filter, tavily
 from app.services.channels import CHECK_OK, normalize_channel_target
 from app.services.commenter_prompts import (
     DEFAULT_FACTCHECK_PROMPT,
+    DEFAULT_INTERLOCUTOR_FACTCHECK_PROMPT,
+    DEFAULT_INTERLOCUTOR_PROMPT,
     DEFAULT_REPLY_PROMPT,
     DEFAULT_WRITER_PROMPT,
+    INTERLOCUTOR_PRESETS,
     STYLE_PRESETS,
 )
 from app.services.content_guard import forbidden_content
@@ -78,6 +81,16 @@ ASSEMBLY_MODES = ("prompt", "template")
 # расписание и ручной прогон сводки к нему не относятся.
 KIND_DIGEST = "digest"
 KIND_COMMENTER = "commenter"
+# «Собеседник» (15.34): отвечает участникам групп. Тоже от push-обновлений,
+# настройки — в той же `commenter_settings`, каналы — группы с проверкой.
+KIND_INTERLOCUTOR = "interlocutor"
+# Типы с настройками `commenter_settings` и проверкой каналов 15.6.
+WRITER_KINDS = (KIND_COMMENTER, KIND_INTERLOCUTOR)
+KIND_NAMES = {
+    KIND_DIGEST: "Сводка",
+    KIND_COMMENTER: "Комментатор",
+    KIND_INTERLOCUTOR: "Собеседник",
+}
 # Заготовка уходит в Telegram сообщением: длиннее его потолка не отправить.
 MAX_PLACEHOLDER_CHARS = 4096
 # Счётчики настроек хранятся в Integer: больше не сохранить. Это потолок
@@ -110,6 +123,38 @@ COMMENTER_DEFAULTS: dict[str, Any] = {
     # соцсети в поиске (15.26): по умолчанию ни одной — как у колонки 0031
     "factcheck_social": [],
 }
+# Свои поля Собеседника (15.34): умолчания — как у колонок ревизии 0034.
+INTERLOCUTOR_DEFAULTS: dict[str, Any] = {
+    "context_messages": 5,
+    "chat_cooldown_minutes": 10,
+    "person_cooldown_hours": 24,
+}
+MAX_CONTEXT_MESSAGES = 20
+HINT_CONTEXT_MESSAGES = (
+    "Сколько предыдущих сообщений чата видят фильтр и автор вместе с "
+    "сообщением; если это ответ — ещё и сообщение, на которое ответили. 0 — "
+    "только само сообщение. Больше контекста — точнее решение, но дороже."
+)
+HINT_COOLDOWNS = (
+    "Проверяются до автора (токены не тратятся) и ещё раз перед отправкой. "
+    "Частые ответы в одном чате выглядят как бот — за это банят."
+)
+HINT_INTERLOCUTOR_WORDS = (
+    "Ответ — только если в сообщении есть хоть одно слово. Слово ищется как "
+    "часть текста без учёта регистра. Пишите основу: «нейросет» поймает "
+    "«нейросеть» и «нейросетями». Слишком короткая основа ловит лишнее: «ии» "
+    "сработает на «линии»."
+)
+HINT_INTERLOCUTOR_WORDS_MODEL = (
+    "Необязательно. Бесплатный предфильтр: срабатывает первым, до модели — "
+    "модель видит только сообщения с хоть одним словом. " + HINT_INTERLOCUTOR_WORDS
+)
+HINT_INTERLOCUTOR_WRITER_PROMPT = (
+    "Как отвечать участнику группы: тон, длина, о чём говорить и чего "
+    "избегать. Показан шаблон платформы; пусто — действует он. Запреты "
+    "ссылок, @упоминаний и телефонов и формат ответа модели система добавляет "
+    "сама — писать их не нужно."
+)
 
 # Тексты под полями формы (15.11). Живут здесь, а не в скрипте: одна точка
 # правды с умолчаниями, и смысл подсказки правится рядом с тем, что она
@@ -234,6 +279,10 @@ class CommenterFields(BaseModel):
     factcheck_social: list[str] | None = Field(
         default=None, max_length=len(tavily.SOCIAL_NETWORKS) * 2
     )
+    # Свои поля Собеседника (15.34); Комментатору присланные — 400.
+    context_messages: int | None = Field(default=None, ge=0, le=MAX_CONTEXT_MESSAGES)
+    chat_cooldown_minutes: int | None = Field(default=None, ge=0, le=MAX_INT)
+    person_cooldown_hours: int | None = Field(default=None, ge=0, le=MAX_INT)
 
     @field_validator("factcheck_social")
     @classmethod
@@ -261,8 +310,9 @@ class ChannelCreate(BaseModel):
 
 class SourceCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
-    action_kind: Literal["digest", "commenter"] = "digest"
-    # Начальные настройки Комментатора — в том же запросе (15.11): отказ
+    action_kind: Literal["digest", "commenter", "interlocutor"] = "digest"
+    # Начальные настройки Комментатора (и Собеседника, 15.34) — в том же
+    # запросе (15.11): отказ
     # второго запроса оставил бы созданный источник с умолчаниями.
     commenter: CommenterFields | None = None
     interval_minutes: int = Field(default=60, ge=5, le=10080)
@@ -372,6 +422,24 @@ def _filter_config(raw: dict[str, Any]) -> post_filter.FilterConfig:
         ) from None
 
 
+def _check_filter_kind(config: post_filter.FilterConfig, kind: str) -> None:
+    """Режим фильтра своего типа (15.34): у Собеседника фильтр обязателен —
+    «Ключевые слова» или «Модель»; «Ключевые слова» — только его режим (у
+    Комментатора слова отсеивают, а не отбирают)."""
+    if kind == KIND_INTERLOCUTOR and config.mode not in ("keywords", "model"):
+        raise HTTPException(
+            status_code=422,
+            detail="Фильтр перед ответом: у Собеседника он обязателен — "
+            "«Ключевые слова» или «Модель d1.2-ultra»",
+        )
+    if kind != KIND_INTERLOCUTOR and config.mode == "keywords":
+        raise HTTPException(
+            status_code=422,
+            detail="Фильтр перед ответом: «Ключевые слова» есть только у "
+            "Собеседника — у Комментатора слова отсеивают («Стоп-слова»)",
+        )
+
+
 def _mirrored_words(config: post_filter.FilterConfig) -> str:
     """Стоп-слова источника по фильтру: их читают карточка («стоп-слова
     заданы») и старый код в окно выкладки. У «Без фильтра» — пусто."""
@@ -414,23 +482,28 @@ async def _active_provider(repo: TenantRepo) -> str:
 
 
 def _commenter_card(
-    settings: CommenterSettings | None, stop_words: str = ""
+    settings: CommenterSettings | None,
+    stop_words: str = "",
+    kind: str = KIND_COMMENTER,
 ) -> dict[str, Any]:
     """Настройки для клиента. Строки нет (источник создан API до 15.11) —
     умолчания: ровно с ними конвейер и работал бы, будь строка создана.
 
     `filter_config` — всегда действующий конфиг (15.32): у строки без него —
-    перенос из прежних полей, тот же, что читают конвейер и слушатель."""
-    config = post_filter.config_of(settings, stop_words).model_dump()
+    перенос из прежних полей, тот же, что читают конвейер и слушатель (у
+    Собеседника — его шаблон). Свои поля Собеседника — только в его карточке."""
+    config = post_filter.config_for(kind, settings, stop_words).model_dump()
+    own = INTERLOCUTOR_DEFAULTS if kind == KIND_INTERLOCUTOR else {}
     if settings is None:
         return {
             **COMMENTER_DEFAULTS,
+            **own,
             "factcheck_social": [],
             "filter_config": config,
             "paused_until": None,
             "pause_reason": None,
         }
-    card = {name: getattr(settings, name) for name in COMMENTER_DEFAULTS}
+    card = {name: getattr(settings, name) for name in (*COMMENTER_DEFAULTS, *own)}
     card["filter_config"] = config
     # из базы — только известные ключи и в порядке кнопок (15.26)
     card["factcheck_social"] = tavily.social_keys(settings.factcheck_social)
@@ -487,6 +560,7 @@ def _apply_commenter(
     *,
     creating: bool,
     active: str = "openrouter",
+    kind: str = KIND_COMMENTER,
 ) -> None:
     """Проверить присланные поля и записать их в строку настроек.
 
@@ -497,7 +571,23 @@ def _apply_commenter(
     сохранённое «С подтверждением» у кабинета, где бот потом отключили, не
     мешает поправить лимит — и не превращается молча в «Авто», то есть в
     публикацию без спроса.
+
+    Собеседник (15.34) — та же строка настроек: свои поля (контекст, лимиты
+    чата и человека), обязательный фильтр, свои промпты по умолчанию; ответов
+    на ответы у него нет.
     """
+    interlocutor = kind == KIND_INTERLOCUTOR
+    if not interlocutor and any(
+        getattr(req, name) is not None for name in INTERLOCUTOR_DEFAULTS
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Контекст и лимиты чата и человека есть только у Собеседника",
+        )
+    if interlocutor and req.replies_enabled:
+        raise HTTPException(
+            status_code=400, detail="У Собеседника нет ответов на ответы"
+        )
     if req.mode == "approve" and (creating or settings.mode != "approve"):
         if not can["approve"]["ok"]:
             raise HTTPException(status_code=400, detail=HINT_NO_BOT)
@@ -505,12 +595,16 @@ def _apply_commenter(
         if not can["precheck"]["ok"]:
             raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
     # Фильтр (15.32): «Модель» сверяется с ключом OpenRouter, только когда её
-    # ВКЛЮЧАЮТ — как прежняя проверка поста.
-    config = (
-        _filter_config(req.filter_config) if req.filter_config is not None else None
-    )
+    # ВКЛЮЧАЮТ — как прежняя проверка поста. Новый Собеседник без присланного
+    # фильтра получает свой шаблон — без фильтра он не работает.
+    raw_config = req.filter_config
+    if raw_config is None and interlocutor and creating:
+        raw_config = dict(post_filter.INTERLOCUTOR_TEMPLATE)
+    config = _filter_config(raw_config) if raw_config is not None else None
+    if config is not None:
+        _check_filter_kind(config, kind)
     if config is not None and config.mode == "model":
-        was = None if creating else post_filter.config_of(settings, "").mode
+        was = None if creating else post_filter.config_for(kind, settings, "").mode
         if was != "model" and not can["precheck"]["ok"]:
             raise HTTPException(status_code=400, detail=HINT_NO_OPENROUTER)
     # Проверка фактов (15.22) — тем же правилом: ключ Tavily сверяется, когда
@@ -541,8 +635,15 @@ def _apply_commenter(
         values["factcheck_social"] = list(req.factcheck_social)
     if req.factcheck_prompt is not None:
         values["factcheck_prompt"] = _own_prompt(
-            req.factcheck_prompt, DEFAULT_FACTCHECK_PROMPT, "Промпт проверки фактов"
+            req.factcheck_prompt,
+            DEFAULT_INTERLOCUTOR_FACTCHECK_PROMPT
+            if interlocutor
+            else DEFAULT_FACTCHECK_PROMPT,
+            "Промпт проверки фактов",
         )
+    for name in INTERLOCUTOR_DEFAULTS:
+        if getattr(req, name) is not None:
+            values[name] = getattr(req, name)
     if req.mode is not None:
         values["mode"] = req.mode
     if req.precheck_enabled is not None:
@@ -564,7 +665,9 @@ def _apply_commenter(
         values["writer_provider"] = (req.writer_provider or active) if model else None
     if req.writer_prompt is not None:
         values["writer_prompt"] = _own_prompt(
-            req.writer_prompt, DEFAULT_WRITER_PROMPT, "Промпт автора"
+            req.writer_prompt,
+            DEFAULT_INTERLOCUTOR_PROMPT if interlocutor else DEFAULT_WRITER_PROMPT,
+            "Промпт автора",
         )
     if req.replies_prompt is not None:
         values["replies_prompt"] = _own_prompt(
@@ -588,13 +691,16 @@ def _apply_commenter(
         setattr(settings, name, value)
 
 
-def _new_settings(repo: TenantRepo) -> CommenterSettings:
+def _new_settings(repo: TenantRepo, kind: str = KIND_COMMENTER) -> CommenterSettings:
     # Умолчания — явно: до flush у объекта SQLAlchemy их ещё нет, а проверка
     # задержки сравнивает с сохранёнными значениями.
     # Списки — копией: общий объект умолчаний не должен оказаться в строке.
     values = {
         k: list(v) if isinstance(v, list) else v for k, v in COMMENTER_DEFAULTS.items()
     }
+    values.update(INTERLOCUTOR_DEFAULTS)
+    if kind == KIND_INTERLOCUTOR:
+        values["filter_config"] = dict(post_filter.INTERLOCUTOR_TEMPLATE)
     return CommenterSettings(user_id=repo.user_id, **values)
 
 
@@ -654,11 +760,12 @@ def _source_card(
         "last_run_at": source.last_run_at,
         "last_outcome": source.last_outcome,
         "created_at": source.created_at,
-        # Настройки — только у Комментатора: у Сводки их нет, и пустой объект
-        # выглядел бы настройками, которые где-то действуют (15.11).
+        # Настройки — только у Комментатора и Собеседника (одна таблица,
+        # 15.34): у Сводки их нет, и пустой объект выглядел бы настройками,
+        # которые где-то действуют (15.11).
         "commenter": (
-            _commenter_card(settings, source.stop_words)
-            if source.action_kind == KIND_COMMENTER
+            _commenter_card(settings, source.stop_words, source.action_kind)
+            if source.action_kind in WRITER_KINDS
             else None
         ),
         "channels": [
@@ -744,20 +851,21 @@ async def _create_source(
     req: SourceCreate, repo: TenantRepo, initial_channel: ChannelCreate | None = None
 ) -> dict:
     settings: CommenterSettings | None = None
-    if req.action_kind == KIND_COMMENTER:
+    if req.action_kind in WRITER_KINDS:
         # Проверка — ДО записи: отвергнутые настройки не оставляют источника.
-        settings = _new_settings(repo)
+        settings = _new_settings(repo, req.action_kind)
         _apply_commenter(
             settings,
             req.commenter or CommenterFields(),
             await _cabinet_can(repo),
             creating=True,
             active=await _active_provider(repo),
+            kind=req.action_kind,
         )
     elif req.commenter is not None:
         raise HTTPException(
             status_code=400,
-            detail="Настройки Комментатора есть только у Комментатора",
+            detail="Настройки ответов есть только у Комментатора и Собеседника",
         )
     source = Monitor(
         public_id=uuid.uuid4().hex[:8],
@@ -771,7 +879,11 @@ async def _create_source(
         stop_words=_check_stop_words(req.stop_words),
         is_active=req.is_active,
     )
-    if settings is not None and settings.filter_config is not None:
+    if (
+        req.action_kind == KIND_COMMENTER
+        and settings is not None
+        and settings.filter_config is not None
+    ):
         source.stop_words = _mirrored_words(
             post_filter.FilterConfig.model_validate(settings.filter_config)
         )
@@ -788,7 +900,7 @@ async def _create_source(
         channel = _new_channel(source, initial_channel, position=0)
         channels.append(channel)
         repo.db.add(channel)
-    if channels and source.action_kind == KIND_COMMENTER:
+    if channels and source.action_kind in WRITER_KINDS:
         await _queue_check(repo, source)
     else:
         await repo.db.commit()
@@ -863,16 +975,16 @@ async def update_commenter(
     """Правка настроек Комментатора. Название и стоп-слова — общие поля
     источника и правятся `PATCH /api/sources/{id}`."""
     source = await _get_or_404(repo, public_id)  # чужой → 404, не 403
-    if source.action_kind != KIND_COMMENTER:
+    if source.action_kind not in WRITER_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="Настройки Комментатора есть только у Комментатора",
+            detail="Настройки ответов есть только у Комментатора и Собеседника",
         )
     settings = await _settings_of(repo, source.id)
     creating = settings is None
     if settings is None:
         # Источник создан API до 15.11 и строки не имеет: правка её заводит.
-        settings = _new_settings(repo)
+        settings = _new_settings(repo, source.action_kind)
         settings.monitor_id = source.id
     _apply_commenter(
         settings,
@@ -880,8 +992,13 @@ async def update_commenter(
         await _cabinet_can(repo),
         creating=False,
         active=await _active_provider(repo),
+        kind=source.action_kind,
     )
-    if req.filter_config is not None and settings.filter_config is not None:
+    if (
+        source.action_kind == KIND_COMMENTER
+        and req.filter_config is not None
+        and settings.filter_config is not None
+    ):
         source.stop_words = _mirrored_words(
             post_filter.FilterConfig.model_validate(settings.filter_config)
         )
@@ -927,7 +1044,9 @@ async def commenter_journal_csv(
     )
     versions = await drafts_of(repo.db, repo.user_id, [row.id for row in rows])
     return Response(
-        content=journal_csv(rows, versions),
+        content=journal_csv(
+            rows, versions, chat=source.action_kind == KIND_INTERLOCUTOR
+        ),
         media_type="text/csv; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="comments-{public_id}.csv"'
@@ -978,6 +1097,11 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
         "sent_text": row.sent_text,
         "edits_count": row.edits_count or 0,
         "final_source": row.final_source,
+        # Собеседник (15.38): автор (имя, не id), его сообщение и беседа.
+        # Текст лежит только у дошедшего до автора (15.37) — у отсеянного None.
+        "author": row.reply_to_sender_name if row.kind == "chat" else None,
+        "message_text": row.reply_to_text if row.kind == "chat" else None,
+        "chat_context": row.chat_context if row.kind == "chat" else None,
     }
 
 
@@ -1021,6 +1145,8 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
         # выше про test_30): пресеты стиля заполняют оба промпта.
         "catalog": {
             "presets": [dict(preset) for preset in STYLE_PRESETS],
+            # стили Собеседника (15.34) — свой список: отвечают человеку
+            "interlocutor_presets": [dict(p) for p in INTERLOCUTOR_PRESETS],
             # кнопки соцсетей в поиске (15.26), в порядке кнопок
             "social_networks": [
                 {"id": key, "name": network["name"]}
@@ -1051,6 +1177,20 @@ async def commenter_defaults(repo: TenantRepo = Depends(get_tenant_repo)) -> dic
         "availability": await _cabinet_can(repo),
         # форма сверяет с ним провайдера модели источника (15.14)
         "active_provider": await _active_provider(repo),
+        # Собеседник (15.34): свои умолчания, промпты и подсказки — объектом
+        "interlocutor": {
+            **INTERLOCUTOR_DEFAULTS,
+            "context_messages_range": {"min": 0, "max": MAX_CONTEXT_MESSAGES},
+            "writer_prompt": DEFAULT_INTERLOCUTOR_PROMPT,
+            "factcheck_prompt": DEFAULT_INTERLOCUTOR_FACTCHECK_PROMPT,
+            "hints": {
+                "context_messages": HINT_CONTEXT_MESSAGES,
+                "cooldowns": HINT_COOLDOWNS,
+                "filter_words": HINT_INTERLOCUTOR_WORDS,
+                "filter_words_model": HINT_INTERLOCUTOR_WORDS_MODEL,
+                "writer_prompt": HINT_INTERLOCUTOR_WRITER_PROMPT,
+            },
+        },
     }
 
 
@@ -1063,6 +1203,11 @@ FILTER_SAMPLE_TEXT = (
     "Пример текста поста: «Запускаем курс по нейросетям — скидка 50% "
     "до пятницы, ссылка в профиле»."
 )
+# Пример сообщения участника группы — для Собеседника (15.35).
+INTERLOCUTOR_SAMPLE_TEXT = (
+    "Пример сообщения: «Подскажите, какую нейросеть взять, чтобы разбирать "
+    "входящие письма?»"
+)
 # «Проверить на примере» тратит деньги кабинета (копейки за вызов) и время
 # OpenRouter: 10 в минуту хватает подобрать порог, но не перебор в цикле.
 FILTER_TEST_LIMIT = 10
@@ -1072,8 +1217,19 @@ MAX_FILTER_TEXT = decisions.MAX_POST_CHARS
 
 class FilterProbe(BaseModel):
     filter_config: dict[str, Any]
-    # пример текста; у Собеседника позже добавится контекст беседы
+    # пример текста: пост Комментатора или сообщение участника Собеседника
     text: str | None = Field(default=None, max_length=MAX_FILTER_TEXT)
+    # Собеседник (15.35): контекст беседы — по строке на сообщение, можно пусто
+    context: str | None = Field(default=None, max_length=MAX_FILTER_TEXT)
+    kind: Literal["commenter", "interlocutor"] = "commenter"
+
+
+def _probe_state(req: FilterProbe, text: str) -> str:
+    """Что увидит модель: у Собеседника — сообщение с контекстом беседы в том
+    же виде, что у слушателя."""
+    if req.kind == KIND_INTERLOCUTOR:
+        return interlocutor.sample_state(text, req.context)
+    return text
 
 
 def _model_config(raw: dict[str, Any]) -> post_filter.FilterConfig:
@@ -1091,8 +1247,13 @@ async def get_decisions_ask() -> post_filter.Ask:
 async def filter_preview(req: FilterProbe) -> dict:
     """Итоговый JSON запроса к Decisions — без вызова и без ключа."""
     config = _model_config(req.filter_config)
-    text = (req.text or "").strip() or FILTER_SAMPLE_TEXT
-    return {"request": post_filter.build_request(config, text)}
+    sample = (
+        INTERLOCUTOR_SAMPLE_TEXT
+        if req.kind == KIND_INTERLOCUTOR
+        else FILTER_SAMPLE_TEXT
+    )
+    text = (req.text or "").strip() or sample
+    return {"request": post_filter.build_request(config, _probe_state(req, text))}
 
 
 @router.post("/api/filter/test")
@@ -1118,7 +1279,7 @@ async def filter_test(
         )
     result = await post_filter.decide(
         config,
-        text,
+        _probe_state(req, text),
         api_key=key,
         base_url=row.openrouter_base_url if row is not None else None,
         ask=ask,
@@ -1159,7 +1320,8 @@ def _new_channel(source: Monitor, req: ChannelCreate, position: int) -> MonitorC
     publish = _check_publish(
         source, req.publish_way, req.placeholder_text, ("ready", "")
     )
-    commenter = source.action_kind == KIND_COMMENTER
+    # Каналы Комментатора и группы Собеседника включает только проверка 15.6.
+    commenter = source.action_kind in WRITER_KINDS
 
     channel = MonitorChannel(
         monitor_id=source.id,
@@ -1221,7 +1383,7 @@ async def add_channel(
         )
 
     repo.db.add(channel)
-    if source.action_kind == KIND_COMMENTER:
+    if source.action_kind in WRITER_KINDS:
         # Задача и канал — одной транзакцией: канал без поставленной
         # проверки остался бы выключенным без всякой причины.
         await _queue_check(repo, source)
@@ -1273,7 +1435,7 @@ async def update_channel(
     )
     if publish is not None:
         channel.publish_way, channel.placeholder_text = publish
-    if req.is_active and source.action_kind == KIND_COMMENTER:
+    if req.is_active and source.action_kind in WRITER_KINDS:
         if channel.check_status != CHECK_OK:
             # Включить в обход проверки значит получить канал, который молчит
             # без причины: группы нет, подписки нет или писать нельзя.
@@ -1366,7 +1528,8 @@ async def run_source(
     if source.action_kind != KIND_DIGEST:
         raise HTTPException(
             status_code=400,
-            detail="Комментатор работает от новых постов, ручного прогона у него нет",
+            detail=f"{KIND_NAMES.get(source.action_kind, source.action_kind)} работает "
+            "от новых сообщений, ручного прогона у него нет",
         )
     live = await _live_job(repo, source.public_id)
     if live is not None:

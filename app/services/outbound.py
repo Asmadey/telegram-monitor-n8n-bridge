@@ -43,6 +43,7 @@ from sqlalchemy.exc import IntegrityError
 from telethon import errors
 
 from app.db import TenantRepo
+from app.models import OUT_STATUSES as OUT_STATUSES
 from app.models import CommenterSettings, CommentLog, TelegramAccount
 from app.services.alerts import alert_owner
 from app.services.content_guard import forbidden_content, keep_labels, render_labels
@@ -61,10 +62,9 @@ FLOOD_WAIT = "flood_wait"
 PEER_FLOOD = "peer_flood"
 TELEGRAM_ERROR = "telegram_error"
 
-# Статусы журнала, при которых сообщение ЛЕЖИТ в группе: отправлено, заменено
-# и «не заменено» (заготовка осталась висеть). Только они входят в суточный
-# лимит: пропуск, отказ человека, ошибка и ожидание сообщений не дали.
-OUT_STATUSES = ("sent", "replaced", "not_replaced")
+# Статусы журнала, при которых сообщение ЛЕЖИТ в группе (`OUT_STATUSES`,
+# живут в моделях с 15.34). Только они входят в суточный лимит: пропуск, отказ
+# человека, ошибка и ожидание сообщений не дали.
 
 QUOTA_WINDOW = datetime.timedelta(hours=24)
 PEER_FLOOD_PAUSE = datetime.timedelta(hours=24)
@@ -286,6 +286,23 @@ async def claim_post(
                     CommentLog.chat_id == chat_id,
                     CommentLog.post_id == post_id,
                     CommentLog.kind == "comment",
+                )
+                .limit(1)
+            )
+        ).first()
+        if taken is not None:
+            return None
+    elif kind == "chat":
+        # Собеседник (15.34): одно решение на сообщение группы у источника
+        taken = (
+            await db.scalars(
+                TenantRepo(db, user_id)
+                .query(CommentLog)
+                .where(
+                    CommentLog.monitor_id == monitor_id,
+                    CommentLog.chat_id == chat_id,
+                    CommentLog.post_id == post_id,
+                    CommentLog.kind == "chat",
                 )
                 .limit(1)
             )
@@ -620,7 +637,11 @@ async def _publish(
         return failure
 
     sent_at = _utcnow()
-    url = comment_link(username, entry.post_id, message.id)
+    if entry.kind == "chat":
+        # Собеседник (15.37): ответ лежит в самой группе — ссылка на него
+        url = f"https://t.me/{username}/{message.id}" if username else ""
+    else:
+        url = comment_link(username, entry.post_id, message.id)
     entry.status = "sent"
     entry.sent_at = sent_at
     entry.comment_message_id = message.id

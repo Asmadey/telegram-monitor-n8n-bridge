@@ -153,6 +153,8 @@ const CHECK_TONES = {
   not_subscribed: { cls: 'check-dot-bad', mark: '×', fallback: 'аккаунт не подписан на канал' },
   not_in_group: { cls: 'check-dot-bad', mark: '×', fallback: 'нужно вступить в группу обсуждения' },
   cant_write: { cls: 'check-dot-bad', mark: '×', fallback: 'в группе обсуждения запрещено писать' },
+  // Собеседник (15.36): по адресу канал, бот или человек — не группа.
+  not_group: { cls: 'check-dot-bad', mark: '×', fallback: 'по адресу не группа' },
 };
 
 export function checkBadge(channel) {
@@ -253,7 +255,13 @@ export function channelRowMarkup(channel) {
 export const KIND_BADGE = {
   digest: { label: 'Сводка', cls: 'kind-badge kind-badge-digest' },
   commenter: { label: 'Комментатор', cls: 'kind-badge kind-badge-commenter' },
+  interlocutor: { label: 'Собеседник', cls: 'kind-badge kind-badge-interlocutor' },
 };
+
+// Типы с настройками ответов (`commenter_settings`): Комментатор и Собеседник.
+export function isWriterKind(kind) {
+  return kind === 'commenter' || kind === 'interlocutor';
+}
 
 export function scenarioBadge(kind) {
   const badge = KIND_BADGE[kind || 'digest'] || { label: kind, cls: 'kind-badge' };
@@ -295,7 +303,7 @@ export function linkifyDetails(details, links) {
 
 const MODE_LABELS = { auto: 'Авто', approve: 'С подтверждением' };
 const PROVIDER_NAMES = { openrouter: 'OpenRouter', ollama: 'Ollama Cloud' };
-const COMMENT_KIND_LABELS = { comment: 'комментарий', reply: 'ответ' };
+const COMMENT_KIND_LABELS = { comment: 'комментарий', reply: 'ответ', chat: 'ответ в группе' };
 const COMMENT_STATUS_LABELS = {
   skipped: 'пропущен',
   awaiting: 'ждёт подтверждения',
@@ -392,13 +400,13 @@ export function writesNowText(factcheckOn) {
 // Список «Стиль комментария». Выбор только заполняет оба промпта ниже —
 // сохраняет кнопка окна. «Свой» выбрать нельзя: он показывает, что тексты
 // правили руками.
-function styleField(presets, selected) {
+function styleField(presets, selected, label = 'Стиль комментария') {
   if (!presets.length) return '';
   const options = presets.map(p => html`<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${p.name}</option>`).join('');
   return html`
     <div class="form-group">
-      <span class="u-fs-caption u-fw-500 u-c-ink">Стиль комментария</span>
-      <select data-style-preset aria-label="Стиль комментария" class="u-mt-xs">
+      <span class="u-fs-caption u-fw-500 u-c-ink">${label}</span>
+      <select data-style-preset aria-label="${label}" class="u-mt-xs">
         ${raw(options)}
         <option value="custom" disabled ${selected === 'custom' ? 'selected' : ''}>Свой</option>
       </select>
@@ -447,13 +455,22 @@ const FILTER_MODES = [
   { id: 'words', name: 'Стоп-слова' },
   { id: 'model', name: 'Модель d1.2-ultra' },
 ];
+// У Собеседника фильтр обязателен (15.34): слова отбирают, а не отсеивают.
+const INTERLOCUTOR_FILTER_MODES = [
+  { id: 'keywords', name: 'Ключевые слова' },
+  { id: 'model', name: 'Модель d1.2-ultra' },
+];
 const FILTER_WORDS_HINT = 'Слово ищется как часть текста без учёта регистра. Пишите основу: «ваканси» поймает «вакансия» и «вакансии». Слишком короткая основа ловит лишнее: «курс» сработает на «дискурс».';
 
 // Конфиг для формы — копией: сохранённый, иначе умолчание с сервера, иначе
 // «Без фильтра» (старый сервер в окно выкладки конфига не отдаёт).
-export function filterConfigOf(settings, defaults) {
+export function filterConfigOf(settings, defaults, kind = 'commenter') {
   const saved = settings && settings.filter_config;
-  const fallback = defaults && defaults.catalog && defaults.catalog.filter_default;
+  const catalog = (defaults && defaults.catalog) || {};
+  // Новый Собеседник — его шаблон «Да/Нет» про ИИ (15.34), а не «Без фильтра».
+  const fallback = kind === 'interlocutor'
+    ? (catalog.filter_templates || {}).interlocutor
+    : catalog.filter_default;
   const base = JSON.parse(JSON.stringify(saved || fallback || FILTER_FALLBACK));
   const config = { ...FILTER_FALLBACK, ...base };
   config.options = (config.options || []).map(o => ({
@@ -577,13 +594,16 @@ function typeFields(config, hints) {
 }
 
 // Итог «Проверить на примере»: ответ модели, вероятности, порог и что будет.
-export function filterResultMarkup(result, config) {
+export function filterResultMarkup(result, config, kind = 'commenter') {
   if (!result) return '';
   const c = config || FILTER_FALLBACK;
+  const chat = kind === 'interlocutor';
   if (result.passed === null || result.passed === undefined) {
     return html`
       <p class="u-fs-caption u-fw-500 u-c-accent-red u-m-0">Модель не ответила: ${result.reason || 'нет ответа'}</p>
-      <p class="u-fs-caption u-c-body-mid u-mt-xs">В Комментаторе этот шаг тогда пропускается: комментарий пишется.</p>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">${chat
+    ? 'Собеседник тогда молчит: ответа не будет, в журнале — пометка.'
+    : 'В Комментаторе этот шаг тогда пропускается: комментарий пишется.'}</p>
     `;
   }
   let answer;
@@ -599,7 +619,8 @@ export function filterResultMarkup(result, config) {
     .sort((a, b) => b[1] - a[1])
     .map(([label, p]) => html`<li>${label} — ${percent(p)}</li>`).join('');
   const met = result.threshold_met ? 'пройден' : 'не пройден';
-  const outcome = result.passed ? 'дальше, комментарий пишется' : 'пропуск, комментария не будет';
+  let outcome = result.passed ? 'дальше, комментарий пишется' : 'пропуск, комментария не будет';
+  if (chat) outcome = result.passed ? 'отвечаем, ответ пишется' : 'молчим, ответа не будет';
   const tone = result.passed ? 'u-c-accent-green-deep' : 'u-c-accent-orange';
   return html`
     <p class="u-fs-caption u-fw-500 u-c-ink u-m-0">${answer}</p>
@@ -611,8 +632,9 @@ export function filterResultMarkup(result, config) {
 
 function filterJsonMarkup(st) {
   const text = st.preview || (st.error ? '' : 'Загрузка…');
+  const what = st.kind === 'interlocutor' ? 'сообщения — пример с контекстом' : 'поста — пример текста';
   return html`
-    <p class="u-fs-caption u-c-body-mid u-m-0">Только просмотр: так уйдёт запрос к модели. Вместо поста — пример текста.</p>
+    <p class="u-fs-caption u-c-body-mid u-m-0">Только просмотр: так уйдёт запрос к модели. Вместо ${what}.</p>
     ${st.error ? raw(html`<p class="u-fs-caption u-c-accent-red u-mt-xs" data-filter-error>${st.error}</p>`) : ''}
     <textarea readonly rows="14" class="${TEXTAREA_CLS} u-ff-monospace u-mt-xs" data-filter-json aria-label="Запрос к модели в JSON">${text}</textarea>
     <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-copy ${st.preview ? '' : 'disabled'}>Копировать</button>
@@ -647,13 +669,27 @@ function filterFormMarkup(st, c, d, scope) {
       <p class="u-fs-caption u-c-mute u-mt-xs">Для «Да/Нет» и «Вариантов» порог — вероятность: 7,5 = 75%. Для «Шкалы» — балл, приведённый к 0–10.</p>
     </div>
     <div class="form-group">
-      <label for="ff-${scope}-sample" class="u-fs-caption u-fw-500 u-c-ink">Проверить на примере</label>
-      <textarea id="ff-${scope}-sample" rows="3" class="${TEXTAREA_CLS} u-mt-xs" data-filter-sample placeholder="Вставьте текст поста">${st.sample || ''}</textarea>
+      <span class="u-fs-caption u-fw-500 u-c-ink">Проверить на примере</span>
+      ${raw(sampleFields(st, scope))}
       <button type="button" class="btn btn-secondary btn-sm u-mt-xs" data-filter-test ${st.testing || !testOk ? 'disabled' : ''}>${st.testing ? 'Проверяем…' : 'Проверить на примере'}</button>
       ${testOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.precheck && can.precheck.hint) || ''}</p>`)}
       ${st.error ? raw(html`<p class="u-fs-caption u-c-accent-red u-mt-xs" data-filter-error>${st.error}</p>`) : ''}
-      <div class="u-mt-xs" data-filter-result aria-live="polite">${raw(filterResultMarkup(st.result, c))}</div>
+      <div class="u-mt-xs" data-filter-result aria-live="polite">${raw(filterResultMarkup(st.result, c, st.kind))}</div>
     </div>
+  `;
+}
+
+// Поля примера: у Комментатора — текст поста; у Собеседника (15.38) —
+// сообщение и беседа перед ним, по строке на сообщение (можно пусто).
+function sampleFields(st, scope) {
+  if (st.kind !== 'interlocutor') {
+    return html`<textarea id="ff-${scope}-sample" rows="3" class="${TEXTAREA_CLS} u-mt-xs" data-filter-sample aria-label="Текст поста" placeholder="Вставьте текст поста">${st.sample || ''}</textarea>`;
+  }
+  return html`
+    <label for="ff-${scope}-sample" class="u-fs-caption u-c-body-mid u-mt-xs">Сообщение</label>
+    <textarea id="ff-${scope}-sample" rows="2" class="${TEXTAREA_CLS} u-mt-xs" data-filter-sample placeholder="Подскажите, как в n8n настроить агента с памятью?">${st.sample || ''}</textarea>
+    <label for="ff-${scope}-context" class="u-fs-caption u-c-body-mid u-mt-xs">Контекст (по строке на сообщение, можно пусто)</label>
+    <textarea id="ff-${scope}-context" rows="3" class="${TEXTAREA_CLS} u-mt-xs" data-filter-context placeholder="Аня: Кто-нибудь связывал Telegram с CRM?">${st.context || ''}</textarea>
   `;
 }
 
@@ -685,11 +721,13 @@ function filterModelMarkup(st, c, d, scope) {
 export function filterBlockMarkup(state, defaults, scope = 'add') {
   const st = state || {};
   const d = defaults || {};
-  const c = st.config || filterConfigOf(null, d);
-  const hints = d.hints || {};
+  const chat = st.kind === 'interlocutor';
+  const c = st.config || filterConfigOf(null, d, st.kind);
+  // У Собеседника свои подсказки слов: они отбирают, а не отсеивают.
+  const hints = chat ? ((d.interlocutor || {}).hints || {}) : (d.hints || {});
   const can = d.availability || {};
   const modelOk = Boolean(can.precheck && can.precheck.ok);
-  const modes = FILTER_MODES.map((m) => {
+  const modes = (chat ? INTERLOCUTOR_FILTER_MODES : FILTER_MODES).map((m) => {
     const off = m.id === 'model' && !modelOk && c.mode !== 'model';
     return html`
       <label class="u-d-flex u-items-center u-gap-xs u-mb-0">
@@ -701,10 +739,11 @@ export function filterBlockMarkup(state, defaults, scope = 'add') {
   const wordsHint = model
     ? (hints.filter_words_model || `Необязательно. Бесплатный предфильтр: срабатывает первым, до модели. ${FILTER_WORDS_HINT}`)
     : (hints.filter_words || FILTER_WORDS_HINT);
+  const name = chat ? 'Ключевые слова' : 'Стоп-слова';
   const words = c.mode === 'none' ? '' : html`
     <div class="form-group">
-      <label for="ff-${scope}-words" class="u-fs-caption u-fw-500 u-c-ink">${model ? 'Стоп-слова (необязательно)' : 'Стоп-слова'}</label>
-      <input type="text" id="ff-${scope}-words" class="u-mt-xs" data-filter-field="words" value="${c.words}" maxlength="4000" placeholder="ваканси, розыгрыш, казино" spellcheck="false">
+      <label for="ff-${scope}-words" class="u-fs-caption u-fw-500 u-c-ink">${model ? `${name} (необязательно)` : name}</label>
+      <input type="text" id="ff-${scope}-words" class="u-mt-xs" data-filter-field="words" value="${c.words}" maxlength="4000" placeholder="${chat ? 'n8n, нейросет, промпт' : 'ваканси, розыгрыш, казино'}" spellcheck="false">
       <p class="u-fs-caption u-c-body-mid u-mt-xs">Через запятую. ${wordsHint}</p>
     </div>
   `;
@@ -725,11 +764,19 @@ function numberOr(value, fallback) {
 
 // Поля Комментатора — для формы создания (`settings` = null) и для окна
 // источника. `scope` различает id списка моделей: форма и окно могут быть в
-// документе одновременно.
-export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
+// документе одновременно. `kind` — 'interlocutor' (15.38): та же строка
+// настроек, свои фильтр, контекст, лимиты и пресеты; ответов на ответы нет.
+export function commenterFieldsMarkup(settings, defaults, scope = 'add', kind = 'commenter') {
   const s = settings || {};
-  const d = defaults || {};
-  const hints = d.hints || {};
+  const base = defaults || {};
+  const chat = kind === 'interlocutor';
+  const own = base.interlocutor || {};
+  // Умолчания и подсказки Собеседника поверх общих: промпты и пресеты у него
+  // свои — он отвечает человеку, а не комментирует пост.
+  const d = chat
+    ? { ...base, writer_prompt: own.writer_prompt || '', factcheck_prompt: own.factcheck_prompt || '' }
+    : base;
+  const hints = chat ? { ...(base.hints || {}), ...(own.hints || {}) } : (base.hints || {});
   const can = d.availability || {};
   const approveOk = Boolean(can.approve && can.approve.ok);
   // Без бота по умолчанию — «Авто»: выбранный недоступный режим не сохранить.
@@ -746,7 +793,8 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
   const listId = `cf-${scope}-models`;
   // Стиль (15.25): пресет — пара текстов для двух промптов; список показывает
   // тот, с которым совпадают оба поля, иначе «Свой».
-  const presets = (d.catalog && d.catalog.presets) || [];
+  const catalog = d.catalog || {};
+  const presets = (chat ? catalog.interlocutor_presets : catalog.presets) || [];
   const writerText = s.writer_prompt || d.writer_prompt || '';
   const factcheckText = s.factcheck_prompt || d.factcheck_prompt || '';
   // Модель источника хранится с провайдером, для которого выбрана (15.14):
@@ -755,9 +803,11 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
   const modelMismatch = Boolean(modelFor && d.active_provider && modelFor !== d.active_provider);
   // Фильтр перед ответом (15.33) — в начале формы. Блок дальше
   // перерисовывает sources.js; первое состояние — конфиг источника.
-  const filter = filterBlockMarkup({ config: filterConfigOf(s, d) }, d, scope);
+  const filter = filterBlockMarkup({ config: filterConfigOf(s, d, kind), kind }, d, scope);
+  const what = chat ? 'ответ' : 'комментарий';
   return html`
     <div data-filter-block>${raw(filter)}</div>
+    ${chat ? raw(chatFields(s, own, hints)) : ''}
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Режим</span>
       <div class="u-d-flex u-items-center u-gap-lg u-mt-xs u-wrap-wrap">
@@ -770,7 +820,7 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
           С подтверждением
         </label>
       </div>
-      <p class="u-fs-caption u-c-body-mid u-mt-xs">Авто — комментарий уходит сам. С подтверждением — бот присылает текст с кнопками, и он уходит только после «Отправить».</p>
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">Авто — ${what} уходит сам. С подтверждением — бот присылает текст с кнопками, и он уходит только после «Отправить».</p>
       ${approveOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-mt-xs">${(can.approve && can.approve.hint) || ''}</p>`)}
     </div>
     <div class="form-group">
@@ -795,57 +845,92 @@ export function commenterFieldsMarkup(settings, defaults, scope = 'add') {
         <p class="u-fs-caption u-c-body-mid u-mt-xs">${hints.delay || ''}</p>
       </div>
     </div>
+    ${chat ? '' : raw(html`
     ${raw(switchField('replies_enabled', 'Отвечать на ответы', Boolean(s.replies_enabled), false, ''))}
-    ${raw(pencilField('replies_prompt', 'Промпт ответов', s.replies_prompt || d.replies_prompt || '', hints.replies_prompt || '', 4))}
+    ${raw(pencilField('replies_prompt', 'Промпт ответов', s.replies_prompt || d.replies_prompt || '', hints.replies_prompt || '', 4))}`)}
     ${raw(switchField('factcheck_enabled', 'Проверка фактов в интернете', factcheckOn, !factcheckOk && !factcheckOn,
-      'Перед комментарием модель выделяет утверждения поста, Tavily ищет по ним источники, и комментарий пишется с учётом найденного. Вердикты видны в боте и журнале.'))}
+      chat
+        ? 'Перед ответом модель выделяет утверждения сообщения, Tavily ищет по ним источники, и ответ пишется с учётом найденного. Вердикты видны в боте и журнале.'
+        : 'Перед комментарием модель выделяет утверждения поста, Tavily ищет по ним источники, и комментарий пишется с учётом найденного. Вердикты видны в боте и журнале.'))}
     ${factcheckOk ? '' : raw(html`<p class="u-fs-caption u-c-accent-orange u-m-0-0-md-0" data-factcheck-hint>${(can.factcheck && can.factcheck.hint) || ''}</p>`)}
-    ${raw(switchField('factcheck_links', 'Ссылки на источники в комментарии', factcheckOn && Boolean(s.factcheck_links), !factcheckOn, hints.factcheck_links || ''))}
+    ${raw(switchField('factcheck_links', chat ? 'Ссылки на источники в ответе' : 'Ссылки на источники в комментарии', factcheckOn && Boolean(s.factcheck_links), !factcheckOn, hints.factcheck_links || ''))}
     ${raw(socialField((d.catalog && d.catalog.social_networks) || [], s.factcheck_social || [], !factcheckOn))}
     <div class="form-group">
       <span class="u-fs-caption u-fw-500 u-c-ink">Сколько утверждений проверять</span>
       <input type="number" data-cf="factcheck_max_claims" min="${range[0]}" max="${range[1]}" step="1" value="${numberOr(s.factcheck_max_claims, numberOr(d.factcheck_max_claims, 3))}" class="u-mt-xs">
       <p class="u-fs-caption u-c-mute u-mt-xs">От ${range[0]} до ${range[1]}: каждое — поиск Tavily (1 кредит).</p>
     </div>
-    ${raw(styleField(presets, presetFor(writerText, factcheckText, presets)))}
+    ${raw(styleField(presets, presetFor(writerText, factcheckText, presets), chat ? 'Стиль ответа' : 'Стиль комментария'))}
     ${raw(pencilField('writer_prompt', 'Промпт автора', writerText, hints.writer_prompt || '', 6))}
     ${raw(pencilField('factcheck_prompt', 'Промпт проверки фактов', factcheckText, hints.factcheck_prompt || '', 5))}
     <p class="u-fs-caption u-fw-500 u-c-ink u-m-0-0-md-0" data-writes-now>${writesNowText(factcheckOn)}</p>
   `;
 }
 
+// Свои поля Собеседника (15.38): контекст и паузы. Умолчания — с сервера
+// (`defaults.interlocutor`), как у колонок ревизии 0034.
+function chatFields(s, own, hints) {
+  const range = own.context_messages_range || {};
+  const max = numberOr(range.max, 20);
+  return html`
+    <div class="form-group">
+      <span class="u-fs-caption u-fw-500 u-c-ink">Сколько сообщений контекста</span>
+      <input type="number" data-cf="context_messages" min="${numberOr(range.min, 0)}" max="${max}" step="1" value="${numberOr(s.context_messages, numberOr(own.context_messages, 5))}" class="u-mt-xs" aria-label="Сколько сообщений контекста">
+      <p class="u-fs-caption u-c-body-mid u-mt-xs">${hints.context_messages || ''} От 0 до ${max}.</p>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <span class="u-fs-caption u-fw-500 u-c-ink">В одном чате — не чаще 1 ответа в, минут</span>
+        <input type="number" data-cf="chat_cooldown_minutes" min="0" step="1" value="${numberOr(s.chat_cooldown_minutes, numberOr(own.chat_cooldown_minutes, 10))}" class="u-mt-xs" aria-label="Пауза чата, минут">
+      </div>
+      <div class="form-group">
+        <span class="u-fs-caption u-fw-500 u-c-ink">Одному человеку — не чаще 1 ответа в, часов</span>
+        <input type="number" data-cf="person_cooldown_hours" min="0" step="1" value="${numberOr(s.person_cooldown_hours, numberOr(own.person_cooldown_hours, 24))}" class="u-mt-xs" aria-label="Пауза человека, часов">
+      </div>
+    </div>
+    <p class="u-fs-caption u-c-body-mid u-m-0-0-md-0">${hints.cooldowns || ''} 0 — без паузы.</p>
+  `;
+}
+
 // Состояние канала Комментатора словами. Канал включает только проверка
 // (15.6), поэтому причина видна текстом строки, а не одной всплывающей
 // подсказкой у точки: «почему канал выключен» — первый вопрос человека.
-export function commenterCheckText(channel) {
+export function commenterCheckText(channel, kind = 'commenter') {
   const c = channel || {};
-  if (c.is_active) return 'Проверка пройдена — канал включён';
-  if (!c.check_status) return 'Ждёт проверки — до неё канал выключен';
-  if (c.check_status === 'ok') return 'Проверка пройдена, канал выключен';
-  return `Канал выключен: ${checkBadge(c).title}`;
+  const [what, What] = kind === 'interlocutor' ? ['группа', 'Группа'] : ['канал', 'Канал'];
+  const on = kind === 'interlocutor' ? 'включена' : 'включён';
+  const off = kind === 'interlocutor' ? 'выключена' : 'выключен';
+  if (c.is_active) return `Проверка пройдена — ${what} ${on}`;
+  if (!c.check_status) return `Ждёт проверки — до неё ${what} ${off}`;
+  if (c.check_status === 'ok') return `Проверка пройдена, ${what} ${off}`;
+  return `${What} ${off}: ${checkBadge(c).title}`;
 }
 
 // Строка канала Комментатора: у него нет лимита, промпта извлечения и
 // потолка токенов — есть способ публикации и текст заготовки.
-export function commenterChannelRowMarkup(channel) {
+export function commenterChannelRowMarkup(channel, kind = 'commenter') {
   const name = channel.chat_title || channel.chat_target;
   const link = checkBadge(channel);
   const way = channel.publish_way === 'placeholder' ? 'placeholder' : 'ready';
+  // У группы Собеседника (15.38) нет способа публикации: ответ — reply в
+  // самой группе, заготовки не бывает.
+  const chat = kind === 'interlocutor';
   return html`
     <div class="card channel-row" data-channel-row="${channel.channel_id}">
       <div class="channel-row-head">
         <span class="check-dot ${link.cls}" title="${link.title}">${link.mark}</span>
         <b class="channel-row-name" title="${channel.chat_target}">${name}</b>
         <span class="channel-row-actions">
-          <button class="btn btn-danger btn-icon-sm" type="button" data-action="remove-channel" data-channel-id="${channel.channel_id}" title="Убрать канал из источника">🗑</button>
+          <button class="btn btn-danger btn-icon-sm" type="button" data-action="remove-channel" data-channel-id="${channel.channel_id}" title="${chat ? 'Убрать группу из источника' : 'Убрать канал из источника'}">🗑</button>
         </span>
         <span class="channel-row-confirm" hidden>
-          <span class="channel-row-ask">Удалить канал «${name}»?</span>
+          <span class="channel-row-ask">Удалить ${chat ? 'группу' : 'канал'} «${name}»?</span>
           <button class="btn btn-danger btn-sm" type="button" data-action="confirm-remove-channel" data-channel-id="${channel.channel_id}">Да</button>
           <button class="btn btn-secondary btn-sm" type="button" data-action="cancel-remove-channel">Нет</button>
         </span>
       </div>
-      <div class="u-fs-caption u-c-body-mid u-mt-xs" data-check-text>${commenterCheckText(channel)}</div>
+      <div class="u-fs-caption u-c-body-mid u-mt-xs" data-check-text>${commenterCheckText(channel, kind)}</div>
+      ${chat ? '' : raw(html`
       <div class="channel-row-edit">
         <div class="channel-row-fields">
           <label class="channel-row-field">Способ публикации
@@ -857,7 +942,7 @@ export function commenterChannelRowMarkup(channel) {
         </div>
         <label class="channel-row-field u-mt-sm">Текст заготовки — обязателен для «Заготовка → правка»</label>
         <textarea data-placeholder-text rows="2" placeholder="Короткая реплика: встаёт первой, пока пишется настоящий комментарий">${channel.placeholder_text || ''}</textarea>
-      </div>
+      </div>`)}
     </div>
   `;
 }
@@ -928,15 +1013,22 @@ export function commentLogRowMarkup(entry) {
   const review = edited
     ? raw(html`${line('Черновик модели', e.original_draft)}${line('Итоговый текст', e.sent_text || e.comment_text)}${line('Правки', `${edits} · итог — ${FINAL_SOURCE_LABELS[e.final_source] || 'ещё не отправлен'}`)}`)
     : line('Текст', e.comment_text);
+  // Собеседник (15.38): автор, его сообщение и беседа — то, на что отвечали.
+  // Текст есть только у прошедшего фильтр: у отсеянного — автор и причина.
+  const chat = e.kind === 'chat';
+  const talk = chat
+    ? raw(html`${line('Автор', e.author)}${line('Сообщение', e.message_text)}${line('Контекст', e.chat_context)}`)
+    : '';
   return html`
     <div class="card channel-row" data-log-row="${e.id}">
       <div class="channel-row-head u-wrap-wrap">
         <b class="u-fs-caption ${tone}">${status}</b>
         <span class="u-fs-caption u-c-body-mid">${COMMENT_KIND_LABELS[e.kind] || e.kind || ''} · ${MODE_LABELS[e.mode] || e.mode || ''}</span>
         <b class="channel-row-name">${e.chat_title || ''}</b>
-        <span class="u-fs-caption u-c-mute" title="Дата и время поста">${formatDateTime(e.post_date || e.created_at)}</span>
+        <span class="u-fs-caption u-c-mute" title="${chat ? 'Дата и время сообщения' : 'Дата и время поста'}">${formatDateTime(e.post_date || e.created_at)}</span>
       </div>
-      ${line('Суть поста', e.post_summary)}
+      ${talk}
+      ${line(chat ? 'Суть вопроса' : 'Суть поста', e.post_summary)}
       ${line('Проверка', verdict)}
       ${line('Причина пропуска', e.skip_reason)}
       ${line('Заготовка', e.placeholder_text)}
@@ -944,8 +1036,8 @@ export function commentLogRowMarkup(entry) {
       ${factcheckMarkup(e.factcheck)}
       ${line('Ошибка', e.error, 'u-c-accent-red')}
       <div class="u-d-flex u-items-center u-gap-md u-mt-xs u-fs-caption u-wrap-wrap">
-        ${postUrl ? raw(html`<a href="${postUrl}" target="_blank" rel="noopener noreferrer">Открыть пост</a>`) : ''}
-        ${commentUrl ? raw(html`<a href="${commentUrl}" target="_blank" rel="noopener noreferrer">Комментарий</a>`) : ''}
+        ${postUrl ? raw(html`<a href="${postUrl}" target="_blank" rel="noopener noreferrer">${chat ? 'Открыть сообщение' : 'Открыть пост'}</a>`) : ''}
+        ${commentUrl ? raw(html`<a href="${commentUrl}" target="_blank" rel="noopener noreferrer">${chat ? 'Ответ' : 'Комментарий'}</a>`) : ''}
         ${Number.isFinite(e.latency_ms) ? raw(html`<span class="u-c-mute" title="От поста до комментария">Задержка ${formatSeconds(e.latency_ms)}</span>`) : ''}
       </div>
     </div>
@@ -981,7 +1073,8 @@ export function commenterStatusText(source, now = new Date()) {
   if (until && !Number.isNaN(until.getTime()) && until > now) {
     return `${mode} · на паузе до ${formatDateTime(until)}`;
   }
-  return `${mode} · работает от новых постов`;
+  const from = source && source.action_kind === 'interlocutor' ? 'сообщений' : 'постов';
+  return `${mode} · работает от новых ${from}`;
 }
 
 export function openModalAnimated(modalEl) {
