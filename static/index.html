@@ -761,8 +761,10 @@
         <div id="commenterJournal" class="form-group" data-commenter-only hidden>
           <div class="u-d-flex u-items-center u-justify-space-between u-gap-sm u-wrap-wrap">
             <label for="commenterJournalStatus" class="u-mb-0">Журнал — последние 100 записей</label>
-            <select id="commenterJournalStatus" class="u-w-180">
+            <div class="u-d-flex u-items-center u-gap-sm">
+            <select id="commenterJournalStatus" class="u-w-180" title="«Правленые» — где черновик модели меняли: разбор ошибок модели">
               <option value="">Все статусы</option>
+              <option value="edited">Правленые</option>
               <option value="skipped">Пропущен</option>
               <option value="awaiting">Ждёт подтверждения</option>
               <option value="sent">Отправлен</option>
@@ -772,6 +774,8 @@
               <option value="error">Ошибка</option>
               <option value="expired">Устарел</option>
             </select>
+            <button id="commenterJournalCsv" class="btn btn-secondary btn-sm" type="button" title="Весь журнал источника (с учётом фильтра) — файлом для Excel: черновик модели, указания, итог">Выгрузить CSV</button>
+            </div>
           </div>
           <div id="commenterJournalList" class="u-mt-sm"></div>
         </div>

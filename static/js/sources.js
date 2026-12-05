@@ -43,6 +43,7 @@ const saveSourceBtn = document.getElementById('saveSourceBtn');
 const editCommenterFields = document.getElementById('editCommenterFields');
 const commenterJournalStatus = document.getElementById('commenterJournalStatus');
 const commenterJournalList = document.getElementById('commenterJournalList');
+const commenterJournalCsv = document.getElementById('commenterJournalCsv');
 
 // Webhook n8n (живёт на вкладке «Интеграция», обслуживается отсюда)
 const webhookUrlInput = document.getElementById('webhookUrl');
@@ -671,10 +672,18 @@ function rememberCommenter(publicId, commenter) {
   }
 }
 
+// Фильтр журнала: статус или «Правленые» (15.30) — это не статус, а
+// признак правки, у сервера свой параметр.
+function journalQuery() {
+  const value = commenterJournalStatus.value;
+  if (value === 'edited') return '?edited=true';
+  return value ? `?status=${encodeURIComponent(value)}` : '';
+}
+
 // Журнал Комментатора: последние сто записей, новые сверху, фильтр по статусу.
 async function loadJournal(publicId) {
   const status = commenterJournalStatus.value;
-  const query = status ? `?status=${encodeURIComponent(status)}` : '';
+  const query = journalQuery();
   commenterJournalList.innerHTML = html`<div class="u-c-mute u-fs-caption u-p-sm-0">Загрузка журнала…</div>`;
   try {
     const res = await apiGet(`/api/sources/${publicId}/comments${query}`);
@@ -693,6 +702,33 @@ async function loadJournal(publicId) {
 commenterJournalStatus.addEventListener('change', () => {
   if (editing && isCommenter(editing)) void loadJournal(editing.public_id);
 });
+
+// Выгрузка журнала в CSV (15.30): файлом, с тем же фильтром, что в окне.
+// Запрос — через apiGet (куки и прокси те же), файл — из Blob, как выгрузка
+// аккаунта: CSP не пускает инлайновые обработчики.
+async function downloadJournalCsv() {
+  if (!editing || !isCommenter(editing)) return;
+  const publicId = editing.public_id;
+  commenterJournalCsv.disabled = true;
+  try {
+    const res = await apiGet(`/api/sources/${publicId}/comments.csv${journalQuery()}`);
+    if (!res.ok) throw new Error('Журнал не выгрузился');
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `comments-${publicId}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    commenterJournalCsv.disabled = false;
+  }
+}
+
+commenterJournalCsv.addEventListener('click', () => void downloadJournalCsv());
 
 function closeSourceModal() {
   closeModalAnimated(sourceModal);
