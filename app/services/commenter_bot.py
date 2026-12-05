@@ -52,6 +52,7 @@ from app.models import (
 from app.services import bot_api, factcheck
 from app.services.alerts import alert_owner
 from app.services.content_guard import forbidden_content, keep_labels, strip_labels
+from app.services.drafts import record_draft
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
 from app.services.llm import _add_tokens
@@ -428,6 +429,16 @@ async def notify_draft_failed(db, entry: CommentLog, reason: str) -> None:
 # --------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Rewritten:
+    """Правка моделью: текст и чем написан (версия `rewrite`, 15.28)."""
+
+    text: str
+    provider: str | None
+    model: str | None
+    tokens: int
+
+
 class CommenterBot:
     """Исполнитель `bot_action`. Зависимости — атрибуты: тест их подменяет."""
 
@@ -750,11 +761,12 @@ class CommenterBot:
         raw = str(payload.get("text") or "").strip()
         if not raw:
             return
+        rewritten: _Rewritten | None = None
         if raw.startswith("="):
             text = raw[1:].strip()
         else:
             try:
-                text = await self._rewrite(db, entry, raw, llm_caller)
+                rewritten = await self._rewrite(db, entry, raw, llm_caller)
             except AuthorFailure as failure:
                 await _say(
                     chat,
@@ -763,6 +775,7 @@ class CommenterBot:
                     "или начните с «=», чтобы отправить текст дословно.",
                 )
                 return
+            text = rewritten.text
         reason = forbidden_content(strip_labels(text))
         if not text:
             reason = "пустой текст"
@@ -777,10 +790,27 @@ class CommenterBot:
             return
         entry.comment_text = text
         entry.bot_state = None
+        # каждая принятая правка — версия истории (15.28): исходный черновик
+        # модели и указания владельца остаются для разбора ошибок
+        if rewritten is None:
+            await record_draft(db, entry, source="owner", text=text)
+        else:
+            await record_draft(
+                db,
+                entry,
+                source="rewrite",
+                text=text,
+                instruction=raw,
+                provider=rewritten.provider,
+                model=rewritten.model,
+                tokens=rewritten.tokens,
+            )
         await db.commit()
         await notify_approval(db, entry)
 
-    async def _rewrite(self, db, entry: CommentLog, instruction: str, llm_caller):
+    async def _rewrite(
+        self, db, entry: CommentLog, instruction: str, llm_caller
+    ) -> _Rewritten:
         """LLM переписывает черновик с учётом указания владельца."""
         from app.services.commenter_pipeline import (
             DEFAULT_FACTCHECK_PROMPT,
@@ -907,4 +937,9 @@ class CommenterBot:
                     chat_title=entry.chat_title or "",
                 )
                 await db.commit()
-        return draft.comment if links is None else keep_labels(draft.comment, links)
+        return _Rewritten(
+            text=draft.comment if links is None else keep_labels(draft.comment, links),
+            provider=provider,
+            model=writer.model,
+            tokens=tokens,
+        )

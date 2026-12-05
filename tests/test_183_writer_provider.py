@@ -243,7 +243,7 @@ async def test_edit_in_the_bot_uses_the_same_choice(_env, db, user):
     await db.commit()
     writer = Writer(json.dumps({"comment": "Короче"}, ensure_ascii=False))
 
-    text = await CommenterBot()._rewrite(db, entry, "короче", writer)
+    text = (await CommenterBot()._rewrite(db, entry, "короче", writer)).text
 
     assert text == "Короче"
     assert writer.calls[0]["model"] == OLLAMA_CABINET, writer.calls[0]["model"]

@@ -69,6 +69,12 @@ COMMENT_STATUSES = (
     "rejected",
     "error",
 )
+# Версия черновика (15.28): `model` — первый текст модели, `rewrite` — модель
+# переписала по указанию владельца, `owner` — текст владельца через «=».
+DRAFT_SOURCES = ("model", "rewrite", "owner")
+# Чей текст ушёл в Telegram: `model` — черновик модели без правок, `edited` —
+# после «Изменить» через модель, `owner` — последний текст владельца.
+FINAL_SOURCES = ("model", "edited", "owner")
 # Категории постов, под которыми не пишем, — по строке на категорию.
 DEFAULT_SKIP_CATEGORIES = (
     "Реклама\nРозыгрыш\nПродажа курса или услуги\nРепост чужого канала"
@@ -863,6 +869,19 @@ class CommentLog(Base):
     # Ответы на ответы берут пакет отсюда, у корня ветки (без нового поиска),
     # а код подставляет в «(источник)» только адреса из него.
     factcheck_json: Mapped[dict | None] = mapped_column(JSON)
+    # Разбор ошибок модели (15.28). `comment_text` — текущий черновик (его
+    # правят «Изменить» и «=»); здесь — то, что правка не трогает: полный
+    # текст поста (у ответа реплика уже в `reply_to_text`), первый текст
+    # модели (пишется один раз), текст, реально ушедший в Telegram, число
+    # принятых правок и чей текст ушёл (FINAL_SOURCES). Версии — в
+    # `comment_drafts`.
+    post_text: Mapped[str | None] = mapped_column(Text)
+    original_draft: Mapped[str | None] = mapped_column(Text)
+    sent_text: Mapped[str | None] = mapped_column(Text)
+    edits_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    final_source: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_now
     )
@@ -893,4 +912,46 @@ class CommentLog(Base):
             sqlite_where=sa_text("kind = 'reply'"),
         ),
         Index("ix_comment_log_user_created", "user_id", "created_at"),
+    )
+
+
+class CommentDraft(Base):
+    """Версия черновика строки журнала Комментатора (15.28).
+
+    Каждый шаг — новая строка, старые не меняются: первый текст модели,
+    каждая правка моделью с указанием владельца, каждый текст владельца через
+    «=». По ним владелец разбирает ошибки модели. Уходят вместе со строкой
+    журнала (CASCADE) и стираются автоочисткой по сроку.
+    """
+
+    __tablename__ = "comment_drafts"
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id"), nullable=False, index=True
+    )
+    entry_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("comment_log.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # номер версии с 1, по порядку шагов
+    n: Mapped[int] = mapped_column(Integer, nullable=False)
+    # значения — DRAFT_SOURCES
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    # указание владельца для `rewrite`
+    instruction: Mapped[str | None] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(16))
+    model: Mapped[str | None] = mapped_column(String(255))
+    tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_now
+    )
+
+    __table_args__ = (
+        UniqueConstraint("entry_id", "n", name="uq_comment_drafts_entry_n"),
     )

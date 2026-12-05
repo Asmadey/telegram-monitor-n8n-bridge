@@ -21,7 +21,7 @@ from sqlalchemy import delete, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import TenantRepo, deleted_count
-from app.models import CommentLog, FeedItem, Job, LogEntry, SentMessage
+from app.models import CommentDraft, CommentLog, FeedItem, Job, LogEntry, SentMessage
 
 
 def _utcnow() -> datetime.datetime:
@@ -80,6 +80,9 @@ async def purge_older_than(
                 CommentLog.placeholder_text.is_not(None),
                 CommentLog.skip_reason.is_not(None),
                 CommentLog.error.is_not(None),
+                CommentLog.post_text.is_not(None),
+                CommentLog.original_draft.is_not(None),
+                CommentLog.sent_text.is_not(None),
             ),
         )
         .values(
@@ -88,9 +91,28 @@ async def purge_older_than(
             placeholder_text=None,
             skip_reason=None,
             error=None,
+            post_text=None,
+            original_draft=None,
+            sent_text=None,
         )
     )
     removed["comments"] = deleted_count(result)
+    # Версии черновиков (15.28) ключом ничего не держат — стареют целиком:
+    # текст, указание владельца. Версии ждущего одобрения не трогаются.
+    awaiting = (
+        repo.query(CommentLog)
+        .with_only_columns(CommentLog.id)
+        .where(CommentLog.status == "awaiting")
+    )
+    await db.execute(
+        delete(CommentDraft).where(
+            CommentDraft.id.in_(
+                repo.query(CommentDraft).with_only_columns(CommentDraft.id)
+            ),
+            CommentDraft.created_at < cutoff,
+            CommentDraft.entry_id.not_in(awaiting),
+        )
+    )
     await db.execute(
         delete(Job).where(
             Job.id.in_(repo.query(Job).with_only_columns(Job.id)),

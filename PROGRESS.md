@@ -5900,3 +5900,23 @@ Ruff, ruff format, mypy чисты.
 **Что не сработало:** умолчание `factcheck_social: []` в корне ответа
 `/api/commenter/defaults` ломало бы свип test_30 — из корня убрано, форма
 считает пустым отсутствие поля.
+
+### 2026-12-05 — задача 15.28 «История черновиков»
+
+**Сделано:** ревизия `0032` (expand): `comment_log` + `post_text`,
+`original_draft`, `sent_text`, `edits_count`, `final_source`; таблица
+`comment_drafts` (версия черновика на каждом шаге). `app/services/drafts.py`:
+`record_draft` (версия `model` заполняет `original_draft` один раз, правки
+растят `edits_count`), `final_source`, `drafts_of`. Версию 1 пишут конвейер
+(способы А и Б) и ответы на ответы; бот — `rewrite` с указанием или `owner`.
+Итог (`sent_text`, `final_source`) пишет слой 15.4 при успешной отправке.
+Таблица — в `TENANT_TABLES`, выгрузке и автоочистке. CLAUDE.md: 32 ревизий,
+head `0032`, 21 таблица.
+
+**Подтверждено:** `tests/test_194_comment_drafts.py` (13 тестов) — красные до
+правки, затем зелёные; полный прогон зелёный; ruff, ruff format, mypy чисты.
+
+**Не подтверждено:** живой бот и прод; `alembic upgrade head` на живом Postgres.
+
+**Что не сработало:** первый вариант `_rewrite` бота возвращал строку — тексту
+правки нужны модель и токены; теперь `_Rewritten`, тест 15.14 читает `.text`.

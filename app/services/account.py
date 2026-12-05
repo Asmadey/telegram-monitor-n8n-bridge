@@ -19,6 +19,7 @@ from sqlalchemy import delete
 
 from app.db import TenantRepo
 from app.models import (
+    CommentDraft,
     CommenterSettings,
     CommentLog,
     FeedItem,
@@ -38,14 +39,17 @@ from app.models import (
     User,
     UserIdentity,
 )
+from app.services.drafts import drafts_of
 
 logger = logging.getLogger(__name__)
 
 # Таблицы тенанта в порядке удаления: сначала зависимые, потом их владельцы.
 # `chat_avatars` и `worker_heartbeats` сюда НЕ входят — они общие: аватарка
 # публичного канала одна на всех, отметка воркера не принадлежит никому.
-# Журнал Комментатора — первым: он ссылается и на каналы, и на источники.
+# Журнал Комментатора — первым: он ссылается и на каналы, и на источники;
+# версии черновиков (15.28) — ещё раньше: они ссылаются на журнал.
 TENANT_TABLES = (
+    CommentDraft,
     CommentLog,
     CommenterSettings,
     MonitorChannel,
@@ -118,6 +122,7 @@ async def export_account(db, user: User) -> dict:
     comments = list(
         await db.scalars(repo.query(CommentLog).order_by(CommentLog.id.desc()))
     )
+    versions = await drafts_of(db, user.id, [c.id for c in comments])
 
     feed = list(await db.scalars(repo.query(FeedItem).order_by(FeedItem.id.desc())))
     journal = list(await db.scalars(repo.query(LogEntry).order_by(LogEntry.id.desc())))
@@ -179,6 +184,27 @@ async def export_account(db, user: User) -> dict:
                 "comment_text": c.comment_text,
                 "comment_url": c.comment_url,
                 "sent_at": c.sent_at.isoformat() if c.sent_at else None,
+                # разбор ошибок модели (15.28): что написала модель, как
+                # правили и что ушло
+                "post_text": c.post_text,
+                "original_draft": c.original_draft,
+                "sent_text": c.sent_text,
+                "edits_count": c.edits_count,
+                "final_source": c.final_source,
+                "drafts": [
+                    {
+                        "n": d.n,
+                        "source": d.source,
+                        "instruction": d.instruction,
+                        "text": d.text,
+                        "model": d.model,
+                        "tokens": d.tokens,
+                        "created_at": d.created_at.isoformat()
+                        if d.created_at
+                        else None,
+                    }
+                    for d in versions.get(c.id, [])
+                ],
             }
             for c in comments
         ],
