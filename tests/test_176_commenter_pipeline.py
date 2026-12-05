@@ -143,13 +143,44 @@ def _answer(**fields) -> str:
 
 
 class Classifier:
+    """Двойник вызова Decisions.
+
+    До 15.31 подменялась функция `classify_post` целиком и возвращала готовый
+    `Verdict` (со `skip`, посчитанным самим тестом). С 15.31 конвейер идёт
+    через единый фильтр, и подменяется только HTTP-вызов: тело запроса →
+    ответ API. Порог и решение считает настоящий код — поэтому тесты ниже
+    стали строже, а не слабее: «Реклама 0,93 → пропуск» теперь вывод
+    фильтра, а не ответ двойника.
+    """
+
     def __init__(self, verdict=None):
         self.verdict = verdict
         self.calls: list[dict] = []
 
-    async def __call__(self, text, categories, *, api_key, base_url=None, **kw):
-        self.calls.append({"text": text, "categories": list(categories)})
-        return self.verdict
+    async def __call__(self, body, *, api_key, base_url=None, **kw):
+        question = body["questions"]["filter"]
+        criteria = question.get("criteria") or {}
+        self.calls.append(
+            {"text": body["state"], "categories": list(criteria.values())}
+        )
+        if self.verdict is None:
+            return None
+        category, probability, tokens = self.verdict
+        key = next(k for k, v in criteria.items() if v.startswith(category))
+        rest = (1 - probability) / max(len(criteria) - 1, 1)
+        return {
+            "answers": {
+                "filter": {
+                    "type": "choice",
+                    "choice": key,
+                    "probabilities": {
+                        k: (probability if k == key else rest) for k in criteria
+                    },
+                    "confidence": probability,
+                }
+            },
+            "usage": {"input_tokens": tokens, "output_tokens": 0},
+        }
 
 
 class Recorder:
@@ -162,9 +193,10 @@ class Recorder:
 
 
 def _verdict(category, probability, skip, tokens=30):
-    from app.services.decisions import Verdict
-
-    return Verdict(category=category, probability=probability, skip=skip, tokens=tokens)
+    """Ответ модели: победил `category` с вероятностью `probability`.
+    `skip` — ожидание теста (порог 0,7), его проверяет уже фильтр."""
+    assert skip == (category != "Обычный пост" and probability >= 0.7)
+    return (category, probability, tokens)
 
 
 # --------------------------------------------------------------------------
@@ -278,7 +310,7 @@ def _harness(db_engine, *, verdict=None, author_timeout=None) -> Harness:
     pipeline = getattr(worker, "commenter", None)
     assert pipeline is not None, "у воркера нет конвейера Комментатора (15.8)"
     classify, alert, notify = Classifier(verdict), Recorder(), Recorder()
-    pipeline.classify = classify
+    pipeline.decisions = classify
     pipeline.alert = alert
     pipeline.notify = notify
     if author_timeout is not None:

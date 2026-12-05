@@ -1,23 +1,21 @@
-"""Клиент OpenRouter Decisions: проверка поста перед комментарием (задача 15.3).
+"""Клиент OpenRouter Decisions (задача 15.3; с 15.31 — транспорт фильтра).
 
-Решения владельца 2026-11-28:
+С 15.31 смысл решений живёт в `post_filter` (единый «Фильтр перед ответом»:
+три типа вопросов, порог, направление). Здесь — то, что от смысла не зависит:
+адрес, модель, один HTTP-запрос (`ask`) и прежний вход `classify_post` —
+обёртка над фильтром с перенесённым конфигом (категории → «Варианты», порог
+7, «Отсеивает»), чтобы поведение 15.3 держалось тем же тестом (test_172).
+
+Решения владельца 2026-11-28, которые остаются в силе:
 
 - модель одна — `liquid/d1.2-ultra` через OpenRouter Decisions API, даже если
   активный провайдер кабинета — Ollama (Ollama пишет только текст);
-- категории пропуска — строки `commenter_settings.skip_categories`; код сам
-  добавляет «Обычный пост», чтобы модели было куда отнести нормальный пост;
-- пропуск — только если победила категория пропуска с вероятностью
-  ≥ `SKIP_THRESHOLD` (константа, поля в настройках нет);
 - любой сбой (HTTP-ошибка, тайм-аут, `refusal`, нет ответа, чужая форма) —
-  «нет ответа», `None`: шаг пропускается, пост идёт дальше (fail-open),
-  тревоги нет.
+  «нет ответа»; что с ним делать (fail-open/closed), решает вызывающий.
 
 API в статусе alpha («the shape may change»), поэтому ответ разбирается
 недоверчиво: всё, что не совпало с ожидаемой формой, — «нет ответа», а не
 исключение у вызывающего.
-
-Ключи criteria — ASCII (`skip_0`, …, `normal`): русский текст живёт только в
-описаниях, ключ возвращается моделью и сравнивается побайтно.
 
 Ключ тенанта уходит только в заголовок `Authorization`; в лог пишутся класс
 исключения и HTTP-код, но не текст исключения и не тело ответа — в них может
@@ -25,7 +23,6 @@ API в статусе alpha («the shape may change»), поэтому отве�
 """
 
 import logging
-import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -36,6 +33,7 @@ DECISIONS_MODEL = "liquid/d1.2-ultra"
 DECISIONS_PATH = "/api/alpha/decisions"
 DEFAULT_DECISIONS_URL = "https://openrouter.ai" + DECISIONS_PATH
 
+# Порог прежней проверки (15.3); перенесённый конфиг — порог 7 из 10.
 SKIP_THRESHOLD = 0.7
 
 # Проверка стоит на пути комментария, который ценен, пока пост свежий. Ответ
@@ -57,8 +55,6 @@ MAX_CATEGORY_LEN = 100
 MAX_POST_CHARS = 4096
 
 NORMAL_CATEGORY = "Обычный пост"
-NORMAL_KEY = "normal"
-QUESTION_ID = "post_kind"
 
 INSTRUCTIONS = (
     "Определи, к какой категории относится пост Telegram-канала. "
@@ -128,94 +124,21 @@ def decisions_url(base_url: str | None) -> str:
     return f"{parts.scheme}://{parts.netloc}{DECISIONS_PATH}"
 
 
-def _criteria(categories: Iterable[str]) -> dict[str, str]:
-    names = [
-        c for c in _clean(categories) if c.casefold() != NORMAL_CATEGORY.casefold()
-    ]
-    criteria = {f"skip_{i}": name for i, name in enumerate(names)}
-    criteria[NORMAL_KEY] = NORMAL_CATEGORY
-    return criteria
+class DecisionsError(Exception):
+    """Сбой вызова Decisions; текст — короткая причина без тела ответа."""
 
 
-def _probability(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    p = float(value)
-    if not math.isfinite(p) or not 0.0 <= p <= 1.0:
-        return None
-    return p
-
-
-def _tokens(usage: object) -> int:
-    if not isinstance(usage, dict):
-        return 0
-    total = 0
-    for field in ("input_tokens", "output_tokens"):
-        v = usage.get(field)
-        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-            total += v
-    return total
-
-
-def _verdict(data: object, criteria: dict[str, str]) -> Verdict | None:
-    if not isinstance(data, dict):
-        return None
-    answers = data.get("answers")
-    if not isinstance(answers, dict):
-        return None
-    answer = answers.get(QUESTION_ID)
-    if not isinstance(answer, dict) or answer.get("type") != "choice":
-        return None  # сюда же попадает {"type": "refusal"}
-    choice = answer.get("choice")
-    if not isinstance(choice, str) or choice not in criteria:
-        return None
-    probs = answer.get("probabilities")
-    raw = probs.get(choice) if isinstance(probs, dict) else None
-    if raw is None:
-        raw = answer.get("confidence")
-    p = _probability(raw)
-    if p is None:
-        return None
-    skip = choice != NORMAL_KEY and p >= SKIP_THRESHOLD
-    return Verdict(
-        category=criteria[choice],
-        probability=p,
-        skip=skip,
-        tokens=_tokens(data.get("usage")),
-    )
-
-
-async def classify_post(
-    text: str | None,
-    categories: Iterable[str],
+async def ask(
+    body: dict,
     *,
-    api_key: str | None,
+    api_key: str,
     base_url: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> Verdict | None:
-    """Отнести пост к категории пропуска или к «Обычному посту».
+) -> dict:
+    """Один запрос к Decisions; JSON ответа или `DecisionsError`.
 
-    `None` — «нет ответа»: нет ключа или текста (без сетевого вызова), сбой
-    HTTP, тайм-аут `DECISIONS_TIMEOUT`, отказ модели, неожиданная форма
-    ответа. Исключения наружу не выходят: проверка — необязательный шаг.
+    Ретраев нет: фильтр стоит на пути ответа, который ценен, пока свежий.
     """
-    if not api_key:
-        return None
-    state = (text or "").strip()[:MAX_POST_CHARS]
-    if not state:
-        return None
-    criteria = _criteria(categories)
-    body = {
-        "model": DECISIONS_MODEL,
-        "state": state,
-        "questions": {
-            QUESTION_ID: {
-                "type": "choice",
-                "instructions": INSTRUCTIONS,
-                "criteria": criteria,
-            }
-        },
-    }
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -230,12 +153,45 @@ async def classify_post(
             )
         if resp.status_code != 200:
             logger.warning("decisions: HTTP %s, check skipped", resp.status_code)
-            return None
+            raise DecisionsError(f"HTTP {resp.status_code}")
         data = resp.json()
     except (httpx.HTTPError, ValueError) as e:
         logger.warning("decisions: %s, check skipped", type(e).__name__)
+        raise DecisionsError(type(e).__name__) from None
+    if not isinstance(data, dict):
+        raise DecisionsError("ответ не того вида")
+    return data
+
+
+async def classify_post(
+    text: str | None,
+    categories: Iterable[str],
+    *,
+    api_key: str | None,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Verdict | None:
+    """Отнести пост к категории пропуска или к «Обычному посту» (15.3).
+
+    С 15.31 — обёртка над единым фильтром (`post_filter`): категории
+    превращаются в «Варианты» перенесённого конфига, порог 7, «Отсеивает».
+    `None` — «нет ответа»: нет ключа или текста (без сетевого вызова), сбой
+    HTTP, тайм-аут, отказ модели, неожиданная форма ответа.
+    """
+    # импорт здесь: post_filter сам импортирует этот модуль (клиент HTTP)
+    from app.services import post_filter
+
+    config = post_filter.legacy_config(True, "\n".join(categories), "")
+    if config.mode != "model":
+        return None  # нет ни одной категории пропуска — пропускать нечего
+    result = await post_filter.decide(
+        config, text, api_key=api_key, base_url=base_url, transport=transport
+    )
+    if result.passed is None:
         return None
-    verdict = _verdict(data, criteria)
-    if verdict is None:
-        logger.info("decisions: no usable answer, check skipped")
-    return verdict
+    return Verdict(
+        category=result.label,
+        probability=result.probability or 0.0,
+        skip=result.passed is False,
+        tokens=result.tokens,
+    )

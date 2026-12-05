@@ -184,7 +184,7 @@ def _worker(db_engine):
         sessionmaker=async_sessionmaker(db_engine, expire_on_commit=False),
         telegram=Gateway(client),
     )
-    worker.commenter.classify = Classifier(None)
+    worker.commenter.decisions = Classifier(None)
     worker.commenter.alert = Recorder()
     return worker, client
 

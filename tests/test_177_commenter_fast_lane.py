@@ -77,7 +77,7 @@ def _worker(db_engine, client=None):
         telegram=Gateway(client or FakeClient()),
         tick_interval=3600.0,
     )
-    worker.commenter.classify = _none
+    worker.commenter.decisions = _none
     worker.commenter.alert = _none
     worker.commenter.notify = _none
     return worker
