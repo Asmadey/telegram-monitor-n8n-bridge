@@ -93,7 +93,9 @@ from app.services.findings import (
     render_findings,
     response_schema,
 )
+from app.services.interlocutor import KIND_INTERLOCUTOR_MESSAGE, scrub_payload
 from app.services.interlocutor_listener import InterlocutorListener
+from app.services.interlocutor_pipeline import InterlocutorPipeline
 from app.services.jobs import (
     JOBS_CHANNEL,
     claim_next_job,
@@ -254,7 +256,13 @@ LANE_MIN_WAIT = 0.1
 # Что берёт дорожка: посты Комментатора и нажатия кнопок бота (15.9) — оба
 # ждёт человек. Исполняются под одним замком: «Отправить» публикует от того
 # же аккаунта и проходит тот же суточный лимит 15.4.
-LANE_KINDS = (KIND_COMMENT_POST, KIND_COMMENT_REPLY, KIND_BOT_ACTION)
+# Собеседник (15.37) — тот же замок: пишет от того же аккаунта.
+LANE_KINDS = (
+    KIND_COMMENT_POST,
+    KIND_COMMENT_REPLY,
+    KIND_BOT_ACTION,
+    KIND_INTERLOCUTOR_MESSAGE,
+)
 
 
 def _utcnow() -> datetime.datetime:
@@ -390,6 +398,8 @@ class Worker:
         self.replies = ReplyPipeline()
         # Кнопки бота подтверждения (15.9): задача `bot_action` от web.
         self.commenter_bot = CommenterBot()
+        # Конвейер Собеседника (15.37): задача `interlocutor_message`.
+        self.interlocutor = InterlocutorPipeline()
 
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: цикл выходит после текущего тика."""
@@ -639,6 +649,26 @@ class Worker:
                         step.payload or payload, ensure_ascii=False
                     )
                     await db.commit()
+                raise JobDeferred(step.defer_until)
+        elif job.kind == KIND_INTERLOCUTOR_MESSAGE:
+            # Конвейер Собеседника (15.37). Текст человека и беседа в очереди
+            # не задерживаются: после шага payload стирается до адреса
+            # (`scrub_payload`) — нужное дальше лежит в строке журнала.
+            job_id = job.id
+            step = await self.interlocutor.run(
+                db,
+                job.user_id,
+                payload,
+                telegram=self.telegram,
+                llm_caller=senders.get("llm_caller"),
+            )
+            stored = await db.get(Job, job_id)
+            if stored is not None:
+                stored.payload_json = json.dumps(
+                    scrub_payload(step.payload or payload), ensure_ascii=False
+                )
+                await db.commit()
+            if step.defer_until is not None:
                 raise JobDeferred(step.defer_until)
         elif job.kind == KIND_BOT_ACTION:
             # Нажатие кнопки бота (15.9): web принял апдейт и поставил задачу,

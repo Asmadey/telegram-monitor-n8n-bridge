@@ -258,3 +258,21 @@ def _aware(value: datetime.datetime | None) -> datetime.datetime | None:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=datetime.timezone.utc)
     return value
+
+
+def scrub_payload(payload: dict) -> dict:
+    """Payload задачи `interlocutor_message` без текста: id и дата сообщения,
+    автор по id, адрес продолжения. `jobs` хранится открытым текстом и виден
+    в интерфейсе, а текст человека нужен только до первого шага (дальше —
+    строка журнала, и только у того, на что отвечаем)."""
+    raw = payload.get("message")
+    message: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    return {
+        **payload,
+        "message": {
+            key: message.get(key)
+            for key in ("id", "date", "sender_id", "name", "reply_to")
+        },
+        "context": [],
+        "replied": None,
+    }

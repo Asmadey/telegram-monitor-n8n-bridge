@@ -53,7 +53,11 @@ def _commenter_events() -> set[str]:
     found: set[str] = set()
     for path in APP.rglob("*.py"):
         found |= set(
-            re.findall(r"[\"'](COMMENTER_[A-Z_]+)[\"']", path.read_text("utf-8"))
+            # и Собеседника (15.37): его события — в той же вкладке «Логи»
+            re.findall(
+                r"[\"']((?:COMMENTER|INTERLOCUTOR)_[A-Z_]+)[\"']",
+                path.read_text("utf-8"),
+            )
         )
     return found
 
@@ -211,9 +215,13 @@ def test_table_has_scenario_column_and_filter():
         (v, t.strip())
         for v, t in re.findall(r'<option value="([^"]*)">([^<]*)</option>', select[1])
     )
-    assert options == {"ALL": "Все", "digest": "Сводка", "commenter": "Комментатор"}, (
-        f"фильтр сценария: {options}"
-    )
+    # третий сценарий — «Собеседник» (15.37)
+    assert options == {
+        "ALL": "Все",
+        "digest": "Сводка",
+        "commenter": "Комментатор",
+        "interlocutor": "Собеседник",
+    }, f"фильтр сценария: {options}"
     assert "filterLogScenario" in LOGS_JS and "scenario=" in LOGS_JS, (
         "фильтр есть в разметке, но запрос журнала его не передаёт"
     )
@@ -236,7 +244,9 @@ def test_badge_is_shared_not_copied():
 def test_every_commenter_event_has_a_russian_name():
     events = _commenter_events()
     assert len(events) >= 15, f"сборщик констант ослеп: {sorted(events)}"
-    labels = dict(re.findall(r"\b(COMMENTER_[A-Z_]+):\s*'([^']+)'", LOGS_JS))
+    labels = dict(
+        re.findall(r"\b((?:COMMENTER|INTERLOCUTOR)_[A-Z_]+):\s*'([^']+)'", LOGS_JS)
+    )
     missing = sorted(events - labels.keys())
     assert not missing, f"события Комментатора без русского названия: {missing}"
     for event in events:
@@ -254,6 +264,11 @@ def test_every_commenter_event_has_a_russian_name():
         "Ответ опубликован",
         "Ошибка отправки",
         "Аккаунт на паузе",
+        # Собеседник (15.37)
+        "Ответ отправлен",
+        "Не подошёл по фильтру",
+        "Фильтр не ответил",
+        "Пропущен по лимиту",
     ):
         assert phrase in labels.values(), f"нет названия «{phrase}»"
 

@@ -637,7 +637,11 @@ async def _publish(
         return failure
 
     sent_at = _utcnow()
-    url = comment_link(username, entry.post_id, message.id)
+    if entry.kind == "chat":
+        # Собеседник (15.37): ответ лежит в самой группе — ссылка на него
+        url = f"https://t.me/{username}/{message.id}" if username else ""
+    else:
+        url = comment_link(username, entry.post_id, message.id)
     entry.status = "sent"
     entry.sent_at = sent_at
     entry.comment_message_id = message.id
