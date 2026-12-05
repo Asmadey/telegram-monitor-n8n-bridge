@@ -32,6 +32,7 @@ const EVENT_LABELS = {
   COMMENTER_NOT_REPLACED: 'Заготовка не заменена',
   COMMENTER_AWAITING: 'Ждёт подтверждения',
   COMMENTER_REJECTED: 'Отклонён',
+  COMMENTER_EXPIRED: 'Устарел',
   COMMENTER_SEND_ERROR: 'Ошибка отправки',
   COMMENTER_ERROR: 'Ошибка Комментатора',
   COMMENTER_PAUSED: 'Аккаунт на паузе',

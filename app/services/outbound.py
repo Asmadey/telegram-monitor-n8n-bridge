@@ -46,6 +46,7 @@ from app.db import TenantRepo
 from app.models import CommenterSettings, CommentLog, TelegramAccount
 from app.services.alerts import alert_owner
 from app.services.content_guard import forbidden_content, keep_labels, render_labels
+from app.services.drafts import final_source
 from app.services.tg_pool import flood_guarded_call
 
 logger = logging.getLogger(__name__)
@@ -428,6 +429,14 @@ def journal_text(text: str, allowed_links: Mapping[int, str] | None) -> str:
     return keep_labels(text, allowed_links)
 
 
+async def _remember_sent(db, entry: CommentLog) -> None:
+    """Итог для разбора ошибок (15.28): текст, ушедший в Telegram (как в
+    журнале — без HTML, с метками ушедших источников), и чей он. Заготовка
+    способа Б — не итог: итог — её замена."""
+    entry.sent_text = entry.comment_text
+    entry.final_source = await final_source(db, entry)
+
+
 def _pause_on_peer_flood(db, settings: CommenterSettings, user_id: int, alert):
     async def _pause() -> None:
         until = _utcnow() + PEER_FLOOD_PAUSE
@@ -622,6 +631,7 @@ async def _publish(
         entry.placeholder_text = outgoing(text, allowed_links)[0]
     else:
         entry.comment_text = journal_text(text, allowed_links)
+        await _remember_sent(db, entry)
     posted = _aware(entry.post_date)
     # «от поста до сообщения» — мера скорости комментария; у ответа она
     # ничего не значит (он ждёт человека, а не пост)
@@ -708,6 +718,7 @@ async def edit_comment(
 
     entry.status = "replaced"
     entry.comment_text = journal_text(text, allowed_links)
+    await _remember_sent(db, entry)
     entry.error = None
     await db.commit()
     return OutboundResult(

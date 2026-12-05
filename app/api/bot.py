@@ -131,6 +131,8 @@ async def _on_callback(db: AsyncSession, user_id: int, callback: dict) -> dict:
     ).first()
     if entry is None:
         return {}  # id чужой (или удалённой) строки — ничего
+    if entry.status == "expired":
+        return _answer(callback, STALE)
     if entry.status != "awaiting":
         return _answer(callback, "Уже обработано")
     text = STALE if is_stale(entry) else ANSWERS[action]

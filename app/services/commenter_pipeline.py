@@ -77,6 +77,7 @@ from app.services.decisions import (
     classify_post,
     parse_skip_categories,
 )
+from app.services.drafts import record_draft
 from app.services.findings import _first_json_block
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log, redact
@@ -819,7 +820,7 @@ class CommenterPipeline:
             return await self._skip(
                 run, f"Пропущен автором: {draft.reason}", event=EVENT_SKIPPED_AUTHOR
             )
-        entry.comment_text = draft.comment
+        await self._first_version(run, draft)
         await run.db.commit()
         if settings.mode != "auto":
             return await self._await_approval(run)
@@ -838,11 +839,28 @@ class CommenterPipeline:
             channel_url=f"https://t.me/{run.username}" if run.username else None,
             post_url=post_link(run.username, run.chat_id, run.post_id),
             post_date=run.post_date,
+            post_text=run.text or None,
             mode=run.settings.mode,
             **fields,
         )
         run.entry = entry
         return entry
+
+    async def _first_version(self, run: _Run, draft: Draft) -> None:
+        """Черновик автора — текущий текст строки и версия 1 истории (15.28):
+        по ней потом видно, что написала модель до правок владельца."""
+        entry, writer = run.entry, run.writer
+        assert entry is not None
+        entry.comment_text = draft.comment
+        await record_draft(
+            run.db,
+            entry,
+            source="model",
+            text=draft.comment,
+            provider=writer.provider if writer else None,
+            model=writer.model if writer else None,
+            tokens=draft.tokens,
+        )
 
     def _secrets(self, run: _Run) -> dict[str, str]:
         if run.secrets is None:
@@ -1120,7 +1138,7 @@ class CommenterPipeline:
             return await self._not_replaced(
                 run, f"автор не написал текст: {failure.reason}"
             )
-        entry.comment_text = draft.comment
+        await self._first_version(run, draft)
         entry.post_summary = draft.summary or None
         await run.db.commit()
         if run.settings.mode != "auto":

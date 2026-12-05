@@ -65,6 +65,7 @@ from app.services.commenter_pipeline import (
     resolve_writer,
 )
 from app.services.content_guard import keep_labels
+from app.services.drafts import record_draft
 from app.services.integrations import integration_secrets
 from app.services.journal import add_log
 from app.services.llm import _add_tokens
@@ -344,6 +345,16 @@ class ReplyPipeline:
                 run, "автор не написал ответ: в тексте одни метки источников"
             )
         entry.comment_text = comment
+        # версия 1 истории черновиков (15.28) — как у комментария
+        await record_draft(
+            run.db,
+            entry,
+            source="model",
+            text=comment,
+            provider=writer.provider,
+            model=writer.model,
+            tokens=draft.tokens,
+        )
         await run.db.commit()
         if settings.mode != "auto":
             return await self._await_approval(run)

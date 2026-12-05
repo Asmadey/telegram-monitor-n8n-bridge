@@ -304,6 +304,7 @@ const COMMENT_STATUS_LABELS = {
   not_replaced: 'не заменён',
   rejected: 'отклонён',
   error: 'ошибка',
+  expired: 'устарел',
 };
 // Классы — целыми именами (test_138): по склейке свип не видит, кто их носит.
 const COMMENT_STATUS_TONES = {
@@ -314,7 +315,20 @@ const COMMENT_STATUS_TONES = {
   not_replaced: 'u-c-accent-red',
   rejected: 'u-c-mute',
   error: 'u-c-accent-red',
+  expired: 'u-c-mute',
 };
+
+// Чей текст ушёл (15.28) — подписи разбора ошибок модели.
+const FINAL_SOURCE_LABELS = {
+  model: 'черновик модели',
+  edited: 'правка моделью',
+  owner: 'ваш текст',
+};
+
+// «Правленая» строка (15.30): правку принимали или ушёл не черновик модели.
+function isEdited(e) {
+  return (Number(e.edits_count) || 0) > 0 || e.final_source === 'edited' || e.final_source === 'owner';
+}
 
 const TEXTAREA_CLS = 'u-w-full u-bd-1-solid-hairline u-rad-xs u-p-sm-md u-ff-inherit u-fs-body-sm u-lh-1_5 u-rs-vertical';
 
@@ -621,6 +635,12 @@ export function commentLogRowMarkup(entry) {
   const line = (label, value, extra = '') => (value
     ? raw(html`<div class="u-fs-caption u-c-body u-mt-xs u-ws-pre-wrap u-wb-break-word ${extra}"><span class="u-c-mute">${label}:</span> ${value}</div>`)
     : '');
+  // Разбор ошибок модели: черновик модели → итог, сколько правок и чей итог.
+  const edited = isEdited(e);
+  const edits = Number(e.edits_count) || 0;
+  const review = edited
+    ? raw(html`${line('Черновик модели', e.original_draft)}${line('Итоговый текст', e.sent_text || e.comment_text)}${line('Правки', `${edits} · итог — ${FINAL_SOURCE_LABELS[e.final_source] || 'ещё не отправлен'}`)}`)
+    : line('Текст', e.comment_text);
   return html`
     <div class="card channel-row" data-log-row="${e.id}">
       <div class="channel-row-head u-wrap-wrap">
@@ -633,7 +653,7 @@ export function commentLogRowMarkup(entry) {
       ${line('Проверка', verdict)}
       ${line('Причина пропуска', e.skip_reason)}
       ${line('Заготовка', e.placeholder_text)}
-      ${line('Текст', e.comment_text)}
+      ${review}
       ${factcheckMarkup(e.factcheck)}
       ${line('Ошибка', e.error, 'u-c-accent-red')}
       <div class="u-d-flex u-items-center u-gap-md u-mt-xs u-fs-caption u-wrap-wrap">

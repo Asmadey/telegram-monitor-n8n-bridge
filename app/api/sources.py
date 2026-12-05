@@ -16,7 +16,7 @@ import json
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 
@@ -48,6 +48,7 @@ from app.services.decisions import (
     NORMAL_CATEGORY,
     parse_skip_categories,
 )
+from app.services.drafts import drafts_of, edited_clause, journal_csv
 from app.services.integrations import integration_secrets
 from app.services.jobs import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING
 from app.services.journal import add_log
@@ -784,19 +785,56 @@ async def commenter_journal(
     public_id: str,
     repo: TenantRepo = Depends(get_tenant_repo),
     status: str | None = None,
+    edited: bool = False,
     limit: int = Query(default=JOURNAL_LIMIT, ge=1, le=JOURNAL_LIMIT),
 ) -> dict:
-    """Журнал Комментатора в окне источника: новые сверху."""
+    """Журнал Комментатора в окне источника: новые сверху. `edited` —
+    только «Правленые» (15.30)."""
     source = await _get_or_404(repo, public_id)  # чужой → 404, не 403
-    stmt = repo.query(CommentLog).where(CommentLog.monitor_id == source.id)
+    stmt = _journal_query(repo, source.id, status, edited)
+    rows = await repo.db.scalars(stmt.order_by(CommentLog.id.desc()).limit(limit))
+    return {"entries": [_journal_entry(row) for row in rows]}
+
+
+# Потолок выгрузки: журнал источника за срок хранения — тысячи строк, не
+# миллионы; больше для разбора в Excel не нужно.
+CSV_LIMIT = 10_000
+
+
+@router.get("/api/sources/{public_id}/comments.csv")
+async def commenter_journal_csv(
+    public_id: str,
+    repo: TenantRepo = Depends(get_tenant_repo),
+    status: str | None = None,
+    edited: bool = False,
+) -> Response:
+    """Журнал источника в CSV для разбора ошибок модели (15.30)."""
+    source = await _get_or_404(repo, public_id)  # чужой → 404, не 403
+    stmt = _journal_query(repo, source.id, status, edited)
+    rows = list(
+        await repo.db.scalars(stmt.order_by(CommentLog.id.desc()).limit(CSV_LIMIT))
+    )
+    versions = await drafts_of(repo.db, repo.user_id, [row.id for row in rows])
+    return Response(
+        content=journal_csv(rows, versions),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="comments-{public_id}.csv"'
+        },
+    )
+
+
+def _journal_query(repo: TenantRepo, source_id: int, status: str | None, edited: bool):
+    stmt = repo.query(CommentLog).where(CommentLog.monitor_id == source_id)
     if status:
         if status not in COMMENT_STATUSES:
             # 422, как у любого неверного параметра: пустой список вместо
             # отказа выглядел бы «таких записей нет»
             raise HTTPException(status_code=422, detail=f"Неизвестный статус: {status}")
         stmt = stmt.where(CommentLog.status == status)
-    rows = await repo.db.scalars(stmt.order_by(CommentLog.id.desc()).limit(limit))
-    return {"entries": [_journal_entry(row) for row in rows]}
+    if edited:
+        stmt = stmt.where(edited_clause())
+    return stmt
 
 
 def _journal_entry(row: CommentLog) -> dict[str, Any]:
@@ -824,6 +862,11 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
         # проверка фактов (15.21): вердикты и источники — отчётом, а не сырым
         # пакетом (фрагменты страниц окну не нужны)
         "factcheck": factcheck.report(row.factcheck_json),
+        # разбор ошибок модели (15.28/15.30): черновик модели → итог
+        "original_draft": row.original_draft,
+        "sent_text": row.sent_text,
+        "edits_count": row.edits_count or 0,
+        "final_source": row.final_source,
     }
 
 
