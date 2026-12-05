@@ -130,6 +130,16 @@ CSV_HEADER = (
     "Токены",
     "Задержка, мс",
 )
+# Собеседник (15.38): вместо поста — группа, автор, его сообщение и беседа.
+CHAT_CSV_HEADER = (
+    "Дата сообщения",
+    "Группа",
+    "Автор",
+    "Ссылка на сообщение",
+    "Сообщение",
+    "Контекст",
+    *CSV_HEADER[4:],
+)
 FINAL_SOURCE_LABELS = {
     "model": "черновик модели",
     "edited": "правка моделью",
@@ -189,21 +199,37 @@ def _final_text(row: CommentLog) -> str | None:
     return None
 
 
-def journal_csv(rows: list[CommentLog], versions: dict[int, list]) -> bytes:
-    """Журнал источника для Excel: UTF-8 с BOM, разделитель `;`."""
+def journal_csv(
+    rows: list[CommentLog], versions: dict[int, list], *, chat: bool = False
+) -> bytes:
+    """Журнал источника для Excel: UTF-8 с BOM, разделитель `;`. `chat` —
+    журнал Собеседника (15.38): колонки группы, автора, сообщения, беседы."""
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
-    writer.writerow(CSV_HEADER)
+    writer.writerow(CHAT_CSV_HEADER if chat else CSV_HEADER)
     for row in rows:
         instructions = [
             d.instruction for d in versions.get(row.id, []) if d.instruction
         ]
-        writer.writerow(
-            [
-                csv_cell(row.post_date.isoformat() if row.post_date else ""),
-                csv_cell(row.chat_title),
+        head = [
+            csv_cell(row.post_date.isoformat() if row.post_date else ""),
+            csv_cell(row.chat_title),
+        ]
+        if chat:
+            head += [
+                csv_cell(row.reply_to_sender_name),
+                csv_cell(row.post_url),
+                csv_cell(row.reply_to_text),
+                csv_cell(row.chat_context),
+            ]
+        else:
+            head += [
                 csv_cell(row.post_url),
                 csv_cell(row.post_text or row.reply_to_text),
+            ]
+        writer.writerow(
+            [
+                *head,
                 csv_cell(_verdict(row)),
                 csv_cell(_factcheck(row)),
                 csv_cell(row.original_draft),

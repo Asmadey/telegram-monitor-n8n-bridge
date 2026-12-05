@@ -1044,7 +1044,9 @@ async def commenter_journal_csv(
     )
     versions = await drafts_of(repo.db, repo.user_id, [row.id for row in rows])
     return Response(
-        content=journal_csv(rows, versions),
+        content=journal_csv(
+            rows, versions, chat=source.action_kind == KIND_INTERLOCUTOR
+        ),
         media_type="text/csv; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="comments-{public_id}.csv"'
@@ -1095,6 +1097,11 @@ def _journal_entry(row: CommentLog) -> dict[str, Any]:
         "sent_text": row.sent_text,
         "edits_count": row.edits_count or 0,
         "final_source": row.final_source,
+        # Собеседник (15.38): автор (имя, не id), его сообщение и беседа.
+        # Текст лежит только у дошедшего до автора (15.37) — у отсеянного None.
+        "author": row.reply_to_sender_name if row.kind == "chat" else None,
+        "message_text": row.reply_to_text if row.kind == "chat" else None,
+        "chat_context": row.chat_context if row.kind == "chat" else None,
     }
 
 

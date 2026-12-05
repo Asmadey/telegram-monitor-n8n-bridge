@@ -778,6 +778,13 @@
       border-color: color-mix(in srgb, var(--accent-purple) 22%, transparent);
     }
 
+    /* «Собеседник» (15.38): свой цвет — розовый акцент палитры. */
+    .kind-badge-interlocutor {
+      background: color-mix(in srgb, var(--accent-pink) 8%, transparent);
+      color: var(--accent-pink);
+      border-color: color-mix(in srgb, var(--accent-pink) 22%, transparent);
+    }
+
     .meta-timeline-row {
       display: flex;
       align-items: center;
